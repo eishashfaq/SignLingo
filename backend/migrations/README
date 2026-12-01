@@ -1,0 +1,19 @@
+# SignLingo database migrations
+
+Alembic reads the PostgreSQL connection URL from `SIGNLINGO_DATABASE_URL`.
+
+Run migrations from the `backend/` directory.
+
+```bash
+# Apply all migrations to the configured database
+alembic upgrade head
+
+# Roll back the latest migration
+alembic downgrade -1
+
+# Generate the upgrade SQL without connecting to PostgreSQL
+alembic upgrade head --sql
+```
+
+In production, `SIGNLINGO_DATABASE_URL` is required. Do not commit credentials or
+a `.env` file containing real secrets.

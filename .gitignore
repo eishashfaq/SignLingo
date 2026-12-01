@@ -1,6 +1,8 @@
-# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
 
-# dependencies
+# Learn more:
+# https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+
+# JavaScript dependencies
 node_modules/
 
 # Expo
@@ -21,7 +23,7 @@ expo-env.d.ts
 # Metro
 .metro-health-check*
 
-# debug
+# Debug
 npm-debug.*
 yarn-debug.*
 yarn-error.*
@@ -30,12 +32,45 @@ yarn-error.*
 .DS_Store
 *.pem
 
-# local env files
-.env*.local
+# Local environment files and secrets
+.env
+.env.*
+!.env.example
+*.env.local
 
-# typescript
-*.tsbuildinfo
+# Python virtual environments
+venv/
+venv311/
+.venv/
+env/
+ENV/
 
-# generated native folders
+# Python cache and compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python testing and tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Python build artifacts
+build/
+dist/
+*.egg-info/
+
+# Generated native folders
 /ios
 /android
+
+# TypeScript
+*.tsbuildinfo
+# WLASL video datasets - keep locally, do not upload publicly yet
+/assets/videos/source/
+/assets/videos/library/
+# Design reference archives - keep locally
+/assets/images/*.pdf
+/assets/images/*.zip

@@ -1,0 +1,450 @@
+import { File } from 'expo-file-system';
+import { fetch as expoFetch } from 'expo/fetch';
+
+import { buildApiUrl } from '../config/apiConfig';
+import {
+  clearStoredTokens,
+  getStoredTokens,
+  setStoredTokens,
+} from './authStorage';
+
+export class ApiError extends Error {
+  constructor(message, { status = 0, code = 'request_failed', data = null } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.data = data;
+  }
+}
+
+let sessionExpiredHandler = null;
+let refreshPromise = null;
+
+export function configureAuthSessionHandlers({ onSessionExpired } = {}) {
+  sessionExpiredHandler =
+    typeof onSessionExpired === 'function' ? onSessionExpired : null;
+}
+
+function extractErrorInfo(payload, fallbackStatus) {
+  if (!payload || typeof payload !== 'object') {
+    return {
+      code: 'request_failed',
+      message: `Request failed with status ${fallbackStatus}.`,
+    };
+  }
+
+  const detail = payload.detail;
+
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    return {
+      code: detail.code || 'request_failed',
+      message:
+        detail.message || `Request failed with status ${fallbackStatus}.`,
+    };
+  }
+
+  if (Array.isArray(detail) && detail.length > 0) {
+    const first = detail[0];
+    const msg =
+      typeof first?.msg === 'string'
+        ? first.msg.replace(/^Value error,\s*/i, '')
+        : `Validation failed (${fallbackStatus}).`;
+    return {
+      code: 'validation_error',
+      message: msg,
+    };
+  }
+
+  if (typeof detail === 'string' && detail.trim()) {
+    return {
+      code: 'request_failed',
+      message: detail,
+    };
+  }
+
+  if (typeof payload.message === 'string' && payload.message.trim()) {
+    return {
+      code: payload.code || 'request_failed',
+      message: payload.message,
+    };
+  }
+
+  return {
+    code: 'request_failed',
+    message: `Request failed with status ${fallbackStatus}.`,
+  };
+}
+
+async function parseJsonSafe(response) {
+  if (response.status === 204) {
+    return null;
+  }
+
+  const text = await response.text();
+  if (!text) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+async function publicRequest(endpoint, { method = 'GET', body, headers } = {}) {
+  let response;
+
+  try {
+    const requestHeaders = {
+      Accept: 'application/json',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...headers,
+    };
+
+    response = await fetch(buildApiUrl(endpoint), {
+      method,
+      headers: requestHeaders,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  } catch {
+    throw new ApiError(
+      'Unable to reach the SignLingo server. Check your connection and API URL.',
+      { status: 0, code: 'network_error' }
+    );
+  }
+
+  const data = await parseJsonSafe(response);
+
+  if (!response.ok) {
+    const { code, message } = extractErrorInfo(data, response.status);
+    throw new ApiError(message, {
+      status: response.status,
+      code,
+      data,
+    });
+  }
+
+  return data;
+}
+
+export async function refreshAccessToken() {
+  if (refreshPromise) {
+    return refreshPromise;
+  }
+
+  refreshPromise = (async () => {
+    const { refreshToken } = await getStoredTokens();
+
+    if (!refreshToken) {
+      throw new ApiError('Your session has expired. Please log in again.', {
+        status: 401,
+        code: 'missing_refresh_token',
+      });
+    }
+
+    try {
+      const tokens = await publicRequest('/auth/refresh', {
+        method: 'POST',
+        body: { refresh_token: refreshToken },
+      });
+
+      await setStoredTokens({
+        accessToken: tokens.access_token,
+        refreshToken: tokens.refresh_token,
+      });
+
+      return tokens.access_token;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        await clearStoredTokens();
+        if (sessionExpiredHandler) {
+          sessionExpiredHandler(
+            'Your session has expired. Please log in again.'
+          );
+        }
+      }
+      throw error;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+
+  return refreshPromise;
+}
+
+async function authorizedRequest(
+  endpoint,
+  { method = 'GET', body, headers, retryOnUnauthorized = true } = {}
+) {
+  let { accessToken } = await getStoredTokens();
+
+  if (!accessToken) {
+    accessToken = await refreshAccessToken();
+  }
+
+  try {
+    return await publicRequest(endpoint, {
+      method,
+      body,
+      headers: {
+        ...headers,
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+  } catch (error) {
+    if (
+      retryOnUnauthorized &&
+      error instanceof ApiError &&
+      error.status === 401
+    ) {
+      const nextAccessToken = await refreshAccessToken();
+      return publicRequest(endpoint, {
+        method,
+        body,
+        headers: {
+          ...headers,
+          Authorization: `Bearer ${nextAccessToken}`,
+        },
+      });
+    }
+    throw error;
+  }
+}
+
+// Health & service status
+export async function checkBackendHealth() {
+  return publicRequest('/health');
+}
+
+export async function getRecognitionStatus() {
+  return publicRequest('/recognition/status');
+}
+
+export async function getTranslationStatus() {
+  return publicRequest('/translation/status');
+}
+
+// Authentication APIs
+export async function registerUser({
+  fullName,
+  email,
+  password,
+  phone = null,
+  displayName = null,
+}) {
+  const payload = {
+    full_name: fullName,
+    email,
+    password,
+    ...(phone ? { phone } : {}),
+    ...(displayName ? { display_name: displayName } : {}),
+  };
+
+  const tokens = await publicRequest('/auth/register', {
+    method: 'POST',
+    body: payload,
+  });
+
+  await setStoredTokens({
+    accessToken: tokens.access_token,
+    refreshToken: tokens.refresh_token,
+  });
+
+  return tokens;
+}
+
+export async function loginUser({ email, password }) {
+  const tokens = await publicRequest('/auth/login', {
+    method: 'POST',
+    body: { email, password },
+  });
+
+  await setStoredTokens({
+    accessToken: tokens.access_token,
+    refreshToken: tokens.refresh_token,
+  });
+
+  return tokens;
+}
+
+export async function logoutSession() {
+  const { refreshToken } = await getStoredTokens();
+
+  try {
+    if (refreshToken) {
+      await authorizedRequest('/auth/logout', {
+        method: 'POST',
+        body: { refresh_token: refreshToken },
+      });
+    }
+  } finally {
+    await clearStoredTokens();
+  }
+}
+
+export async function logoutAllSessions() {
+  try {
+    await authorizedRequest('/auth/logout-all', {
+      method: 'POST',
+    });
+  } finally {
+    await clearStoredTokens();
+  }
+}
+
+export async function changePassword({ currentPassword, newPassword }) {
+  await authorizedRequest('/auth/change-password', {
+    method: 'POST',
+    body: {
+      current_password: currentPassword,
+      new_password: newPassword,
+    },
+  });
+}
+
+export async function requestPasswordReset(email) {
+  return publicRequest('/auth/forgot-password', {
+    method: 'POST',
+    body: { email },
+  });
+}
+
+export async function verifyResetToken(token) {
+  return publicRequest('/auth/verify-reset-token', {
+    method: 'POST',
+    body: { token },
+  });
+}
+
+export async function confirmPasswordReset({ token, newPassword }) {
+  return publicRequest('/auth/reset-password', {
+    method: 'POST',
+    body: {
+      token,
+      new_password: newPassword,
+    },
+  });
+}
+
+// User Profile APIs
+export async function getMyProfile() {
+  return authorizedRequest('/users/me');
+}
+
+export async function updateMyProfile({ fullName, displayName, phone }) {
+  const body = {};
+  if (fullName !== undefined) body.full_name = fullName;
+  if (displayName !== undefined) body.display_name = displayName;
+  if (phone !== undefined) body.phone = phone;
+
+  return authorizedRequest('/users/me', {
+    method: 'PUT',
+    body,
+  });
+}
+
+export async function deactivateMyAccount() {
+  await authorizedRequest('/users/me', {
+    method: 'DELETE',
+  });
+  await clearStoredTokens();
+}
+
+// Favorites APIs
+export async function getFavorites({ offset = 0, limit = 100 } = {}) {
+  return authorizedRequest(`/favorites?offset=${offset}&limit=${limit}`);
+}
+
+export async function createFavorite(signLabel) {
+  return authorizedRequest('/favorites', {
+    method: 'POST',
+    body: { sign_label: signLabel },
+  });
+}
+
+export async function deleteFavorite(favoriteId) {
+  return authorizedRequest(`/favorites/${favoriteId}`, {
+    method: 'DELETE',
+  });
+}
+
+// History APIs
+export async function getHistory({ offset = 0, limit = 50, eventType = null } = {}) {
+  const params = new URLSearchParams({
+    offset: String(offset),
+    limit: String(limit),
+  });
+  if (eventType) {
+    params.set('event_type', eventType);
+  }
+
+  return authorizedRequest(`/history?${params.toString()}`);
+}
+
+export async function createHistory({
+  eventType,
+  resultLabel,
+  confidence = null,
+  metadata = null,
+}) {
+  return authorizedRequest('/history', {
+    method: 'POST',
+    body: {
+      event_type: eventType,
+      result_label: resultLabel,
+      ...(confidence !== null && confidence !== undefined ? { confidence } : {}),
+      ...(metadata !== null && metadata !== undefined ? { metadata } : {}),
+    },
+  });
+}
+
+export async function deleteHistoryItem(historyId) {
+  return authorizedRequest(`/history/${historyId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function clearHistory() {
+  return authorizedRequest('/history', {
+    method: 'DELETE',
+  });
+}
+
+// Upload a recorded video for ASL recognition
+export async function recognizeSign(videoUri) {
+  try {
+    const videoFile = new File(videoUri);
+
+    const formData = new FormData();
+    formData.append('file', videoFile);
+
+    const response = await expoFetch(
+      buildApiUrl('/recognition/predict'),
+      {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+        },
+        body: formData,
+      }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        result.detail?.message ||
+        result.detail ||
+        result.message ||
+        'Recognition failed.'
+      );
+    }
+
+    return result;
+  } catch (error) {
+    console.error('SignLingo Recognition Error:', error.message);
+    throw error;
+  }
+}
