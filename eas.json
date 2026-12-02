@@ -1,0 +1,27 @@
+﻿{
+  "cli": {
+    "version": ">= 16.0.0",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "preview": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_ENV": "production",
+        "EXPO_PUBLIC_API_BASE_URL": "https://REPLACE-WITH-YOUR-HF-SPACE.hf.space"
+      }
+    },
+    "production": {
+      "android": {
+        "buildType": "app-bundle"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_ENV": "production",
+        "EXPO_PUBLIC_API_BASE_URL": "https://REPLACE-WITH-YOUR-HF-SPACE.hf.space"
+      }
+    }
+  }
+}
