@@ -162,6 +162,21 @@ export function getMainApiBaseUrl() {
   );
 }
 
+// Authentication/profile endpoints belong to the Auth backend.
+// Everything else defaults to the Main backend.
+export function isAuthEndpoint(endpoint) {
+  const value = typeof endpoint === 'string' ? endpoint : '';
+  return (
+    value.startsWith('/auth/') ||
+    value === '/users/me' ||
+    value.startsWith('/users/me?')
+  );
+}
+
+export function getApiTargetForEndpoint(endpoint) {
+  return isAuthEndpoint(endpoint) ? 'auth' : 'main';
+}
+
 // Backward compatibility: existing API calls continue using the main backend.
 export function getApiBaseUrl() {
   return getMainApiBaseUrl();
@@ -181,7 +196,7 @@ export function buildMainApiUrl(endpoint) {
   return `${baseUrl}${normalizedEndpoint}`;
 }
 
-// Kept for existing code until we update api.js.
+// Kept for existing code; defaults to main backend.
 export function buildApiUrl(endpoint) {
   return buildMainApiUrl(endpoint);
 }

@@ -5,6 +5,7 @@ import { fetch as expoFetch } from 'expo/fetch';
 import {
   buildAuthApiUrl,
   buildMainApiUrl,
+  isAuthEndpoint,
 } from '../config/apiConfig';
 
 import {
@@ -31,14 +32,7 @@ export function configureAuthSessionHandlers({ onSessionExpired } = {}) {
     typeof onSessionExpired === 'function' ? onSessionExpired : null;
 }
 
-// Authentication and profile endpoints belong to the Auth backend.
-function isAuthEndpoint(endpoint) {
-  return (
-    endpoint.startsWith('/auth/') ||
-    endpoint === '/users/me' ||
-    endpoint.startsWith('/users/me?')
-  );
-}
+// Routing is centralized here: /auth/* and /users/me -> Auth API, all else -> Main API.
 
 function getRequestUrl(endpoint, apiType = 'main') {
   return apiType === 'auth'
@@ -496,31 +490,36 @@ export async function recognizeSign(videoUri) {
     const formData = new FormData();
     formData.append('file', videoFile);
 
-    const response = await expoFetch(
-      buildMainApiUrl('/recognition/predict'),
-      {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-        },
-        body: formData,
-      }
-    );
+    const response = await expoFetch(buildMainApiUrl('/recognition/predict'), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+      },
+      body: formData,
+    });
 
-    const result = await response.json();
+    const data = await parseJsonSafe(response);
 
     if (!response.ok) {
-      throw new Error(
-        result.detail?.message ||
-        result.detail ||
-        result.message ||
-        'Recognition failed.'
-      );
+      const { code, message } = extractErrorInfo(data, response.status);
+      throw new ApiError(message, {
+        status: response.status,
+        code,
+        data,
+      });
     }
 
-    return result;
+    return data;
   } catch (error) {
-    console.error('SignLingo Recognition Error:', error.message);
-    throw error;
+    if (error instanceof ApiError) {
+      console.error('SignLingo Recognition Error:', error.message);
+      throw error;
+    }
+
+    console.error('SignLingo Recognition Error:', error?.message || String(error));
+    throw new ApiError(
+      'Unable to reach the SignLingo server for sign recognition. Check your connection and API URL.',
+      { status: 0, code: 'network_error' }
+    );
   }
 }
