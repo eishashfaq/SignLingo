@@ -1,7 +1,12 @@
+
 import { File } from 'expo-file-system';
 import { fetch as expoFetch } from 'expo/fetch';
 
-import { buildApiUrl } from '../config/apiConfig';
+import {
+  buildAuthApiUrl,
+  buildMainApiUrl,
+} from '../config/apiConfig';
+
 import {
   clearStoredTokens,
   getStoredTokens,
@@ -24,6 +29,39 @@ let refreshPromise = null;
 export function configureAuthSessionHandlers({ onSessionExpired } = {}) {
   sessionExpiredHandler =
     typeof onSessionExpired === 'function' ? onSessionExpired : null;
+}
+
+// Authentication and profile endpoints belong to the Auth backend.
+function isAuthEndpoint(endpoint) {
+  return (
+    endpoint.startsWith('/auth/') ||
+    endpoint === '/users/me' ||
+    endpoint.startsWith('/users/me?')
+  );
+}
+
+function getRequestUrl(endpoint, apiType = 'main') {
+  return apiType === 'auth'
+    ? buildAuthApiUrl(endpoint)
+    : buildMainApiUrl(endpoint);
+}
+
+async function parseJsonSafe(response) {
+  if (response.status === 204) {
+    return null;
+  }
+
+  const text = await response.text();
+
+  if (!text) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 function extractErrorInfo(payload, fallbackStatus) {
@@ -50,6 +88,7 @@ function extractErrorInfo(payload, fallbackStatus) {
       typeof first?.msg === 'string'
         ? first.msg.replace(/^Value error,\s*/i, '')
         : `Validation failed (${fallbackStatus}).`;
+
     return {
       code: 'validation_error',
       message: msg,
@@ -76,24 +115,13 @@ function extractErrorInfo(payload, fallbackStatus) {
   };
 }
 
-async function parseJsonSafe(response) {
-  if (response.status === 204) {
-    return null;
-  }
+async function publicRequest(
+  endpoint,
+  { method = 'GET', body, headers } = {},
+  apiType
+) {
+  const destination = apiType || (isAuthEndpoint(endpoint) ? 'auth' : 'main');
 
-  const text = await response.text();
-  if (!text) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-
-async function publicRequest(endpoint, { method = 'GET', body, headers } = {}) {
   let response;
 
   try {
@@ -103,7 +131,7 @@ async function publicRequest(endpoint, { method = 'GET', body, headers } = {}) {
       ...headers,
     };
 
-    response = await fetch(buildApiUrl(endpoint), {
+    response = await fetch(getRequestUrl(endpoint, destination), {
       method,
       headers: requestHeaders,
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -119,6 +147,7 @@ async function publicRequest(endpoint, { method = 'GET', body, headers } = {}) {
 
   if (!response.ok) {
     const { code, message } = extractErrorInfo(data, response.status);
+
     throw new ApiError(message, {
       status: response.status,
       code,
@@ -129,6 +158,7 @@ async function publicRequest(endpoint, { method = 'GET', body, headers } = {}) {
   return data;
 }
 
+// Token refresh always uses the authentication backend.
 export async function refreshAccessToken() {
   if (refreshPromise) {
     return refreshPromise;
@@ -145,10 +175,14 @@ export async function refreshAccessToken() {
     }
 
     try {
-      const tokens = await publicRequest('/auth/refresh', {
-        method: 'POST',
-        body: { refresh_token: refreshToken },
-      });
+      const tokens = await publicRequest(
+        '/auth/refresh',
+        {
+          method: 'POST',
+          body: { refresh_token: refreshToken },
+        },
+        'auth'
+      );
 
       await setStoredTokens({
         accessToken: tokens.access_token,
@@ -159,12 +193,14 @@ export async function refreshAccessToken() {
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         await clearStoredTokens();
+
         if (sessionExpiredHandler) {
           sessionExpiredHandler(
             'Your session has expired. Please log in again.'
           );
         }
       }
+
       throw error;
     } finally {
       refreshPromise = null;
@@ -174,10 +210,13 @@ export async function refreshAccessToken() {
   return refreshPromise;
 }
 
+// Protected requests stay on their original backend after token refresh.
 async function authorizedRequest(
   endpoint,
   { method = 'GET', body, headers, retryOnUnauthorized = true } = {}
 ) {
+  const destination = isAuthEndpoint(endpoint) ? 'auth' : 'main';
+
   let { accessToken } = await getStoredTokens();
 
   if (!accessToken) {
@@ -185,14 +224,18 @@ async function authorizedRequest(
   }
 
   try {
-    return await publicRequest(endpoint, {
-      method,
-      body,
-      headers: {
-        ...headers,
-        Authorization: `Bearer ${accessToken}`,
+    return await publicRequest(
+      endpoint,
+      {
+        method,
+        body,
+        headers: {
+          ...headers,
+          Authorization: `Bearer ${accessToken}`,
+        },
       },
-    });
+      destination
+    );
   } catch (error) {
     if (
       retryOnUnauthorized &&
@@ -200,33 +243,39 @@ async function authorizedRequest(
       error.status === 401
     ) {
       const nextAccessToken = await refreshAccessToken();
-      return publicRequest(endpoint, {
-        method,
-        body,
-        headers: {
-          ...headers,
-          Authorization: `Bearer ${nextAccessToken}`,
+
+      return publicRequest(
+        endpoint,
+        {
+          method,
+          body,
+          headers: {
+            ...headers,
+            Authorization: `Bearer ${nextAccessToken}`,
+          },
         },
-      });
+        destination
+      );
     }
+
     throw error;
   }
 }
 
-// Health & service status
+// Main backend health and service status
 export async function checkBackendHealth() {
-  return publicRequest('/health');
+  return publicRequest('/health', {}, 'main');
 }
 
 export async function getRecognitionStatus() {
-  return publicRequest('/recognition/status');
+  return publicRequest('/recognition/status', {}, 'main');
 }
 
 export async function getTranslationStatus() {
-  return publicRequest('/translation/status');
+  return publicRequest('/translation/status', {}, 'main');
 }
 
-// Authentication APIs
+// Authentication APIs - Auth backend
 export async function registerUser({
   fullName,
   email,
@@ -242,10 +291,14 @@ export async function registerUser({
     ...(displayName ? { display_name: displayName } : {}),
   };
 
-  const tokens = await publicRequest('/auth/register', {
-    method: 'POST',
-    body: payload,
-  });
+  const tokens = await publicRequest(
+    '/auth/register',
+    {
+      method: 'POST',
+      body: payload,
+    },
+    'auth'
+  );
 
   await setStoredTokens({
     accessToken: tokens.access_token,
@@ -256,10 +309,14 @@ export async function registerUser({
 }
 
 export async function loginUser({ email, password }) {
-  const tokens = await publicRequest('/auth/login', {
-    method: 'POST',
-    body: { email, password },
-  });
+  const tokens = await publicRequest(
+    '/auth/login',
+    {
+      method: 'POST',
+      body: { email, password },
+    },
+    'auth'
+  );
 
   await setStoredTokens({
     accessToken: tokens.access_token,
@@ -305,36 +362,49 @@ export async function changePassword({ currentPassword, newPassword }) {
 }
 
 export async function requestPasswordReset(email) {
-  return publicRequest('/auth/forgot-password', {
-    method: 'POST',
-    body: { email },
-  });
+  return publicRequest(
+    '/auth/forgot-password',
+    {
+      method: 'POST',
+      body: { email },
+    },
+    'auth'
+  );
 }
 
 export async function verifyResetToken(token) {
-  return publicRequest('/auth/verify-reset-token', {
-    method: 'POST',
-    body: { token },
-  });
+  return publicRequest(
+    '/auth/verify-reset-token',
+    {
+      method: 'POST',
+      body: { token },
+    },
+    'auth'
+  );
 }
 
 export async function confirmPasswordReset({ token, newPassword }) {
-  return publicRequest('/auth/reset-password', {
-    method: 'POST',
-    body: {
-      token,
-      new_password: newPassword,
+  return publicRequest(
+    '/auth/reset-password',
+    {
+      method: 'POST',
+      body: {
+        token,
+        new_password: newPassword,
+      },
     },
-  });
+    'auth'
+  );
 }
 
-// User Profile APIs
+// User Profile APIs - Auth backend
 export async function getMyProfile() {
   return authorizedRequest('/users/me');
 }
 
 export async function updateMyProfile({ fullName, displayName, phone }) {
   const body = {};
+
   if (fullName !== undefined) body.full_name = fullName;
   if (displayName !== undefined) body.display_name = displayName;
   if (phone !== undefined) body.phone = phone;
@@ -349,10 +419,11 @@ export async function deactivateMyAccount() {
   await authorizedRequest('/users/me', {
     method: 'DELETE',
   });
+
   await clearStoredTokens();
 }
 
-// Favorites APIs
+// Favorites APIs - Main backend
 export async function getFavorites({ offset = 0, limit = 100 } = {}) {
   return authorizedRequest(`/favorites?offset=${offset}&limit=${limit}`);
 }
@@ -370,12 +441,17 @@ export async function deleteFavorite(favoriteId) {
   });
 }
 
-// History APIs
-export async function getHistory({ offset = 0, limit = 50, eventType = null } = {}) {
+// History APIs - Main backend
+export async function getHistory({
+  offset = 0,
+  limit = 50,
+  eventType = null,
+} = {}) {
   const params = new URLSearchParams({
     offset: String(offset),
     limit: String(limit),
   });
+
   if (eventType) {
     params.set('event_type', eventType);
   }
@@ -412,7 +488,7 @@ export async function clearHistory() {
   });
 }
 
-// Upload a recorded video for ASL recognition
+// Upload a recorded video to the Main backend for sign recognition.
 export async function recognizeSign(videoUri) {
   try {
     const videoFile = new File(videoUri);
@@ -421,7 +497,7 @@ export async function recognizeSign(videoUri) {
     formData.append('file', videoFile);
 
     const response = await expoFetch(
-      buildApiUrl('/recognition/predict'),
+      buildMainApiUrl('/recognition/predict'),
       {
         method: 'POST',
         headers: {

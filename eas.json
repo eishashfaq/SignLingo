@@ -1,4 +1,5 @@
-﻿{
+
+{
   "cli": {
     "version": ">= 16.0.0",
     "appVersionSource": "remote"
@@ -11,7 +12,8 @@
       },
       "env": {
         "EXPO_PUBLIC_API_ENV": "production",
-        "EXPO_PUBLIC_API_BASE_URL": "https://REPLACE-WITH-YOUR-HF-SPACE.hf.space"
+        "EXPO_PUBLIC_AUTH_API_BASE_URL": "https://signlingo-auth-qnw8.onrender.com",
+        "EXPO_PUBLIC_MAIN_API_BASE_URL": "https://REPLACE-WITH-YOUR-MAIN-BACKEND-URL"
       }
     },
     "production": {
@@ -20,7 +22,8 @@
       },
       "env": {
         "EXPO_PUBLIC_API_ENV": "production",
-        "EXPO_PUBLIC_API_BASE_URL": "https://REPLACE-WITH-YOUR-HF-SPACE.hf.space"
+        "EXPO_PUBLIC_AUTH_API_BASE_URL": "https://signlingo-auth-qnw8.onrender.com",
+        "EXPO_PUBLIC_MAIN_API_BASE_URL": "https://REPLACE-WITH-YOUR-MAIN-BACKEND-URL"
       }
     }
   }

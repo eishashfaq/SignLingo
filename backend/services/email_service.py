@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import json
@@ -13,6 +14,7 @@ from config import (
     EMAIL_PROVIDER_NONE,
     EMAIL_PROVIDER_RESEND,
     EMAIL_PROVIDER_SMTP,
+    EMAIL_PROVIDER_GOOGLE_APPS_SCRIPT,
     EmailSettings,
     get_email_settings,
 )
@@ -40,7 +42,10 @@ class EmailProvider(Protocol):
         """Deliver a password-reset email containing the single-use token."""
 
 
-def _build_reset_link(reset_url_base: Optional[str], reset_token: str) -> Optional[str]:
+def _build_reset_link(
+    reset_url_base: Optional[str],
+    reset_token: str,
+) -> Optional[str]:
     if not reset_url_base:
         return None
 
@@ -55,6 +60,7 @@ def _build_password_reset_body(
     reset_url_base: Optional[str],
 ) -> str:
     reset_link = _build_reset_link(reset_url_base, reset_token)
+
     lines = [
         "You requested a password reset for your SignLingo account.",
         "",
@@ -71,6 +77,7 @@ def _build_password_reset_body(
             "If you did not request a password reset, you can safely ignore this email.",
         ]
     )
+
     return "\n".join(lines)
 
 
@@ -92,6 +99,7 @@ class SmtpEmailProvider:
         message["Subject"] = "SignLingo Password Reset"
         message["From"] = self._settings.from_address
         message["To"] = to_email
+
         message.set_content(
             _build_password_reset_body(
                 reset_token=reset_token,
@@ -115,7 +123,9 @@ class SmtpEmailProvider:
                             self._settings.smtp_username,
                             self._settings.smtp_password or "",
                         )
+
                     server.send_message(message)
+
             else:
                 with smtplib.SMTP(
                     self._settings.smtp_host,
@@ -124,14 +134,19 @@ class SmtpEmailProvider:
                 ) as server:
                     if self._settings.smtp_use_tls:
                         server.starttls(context=context)
+
                     if self._settings.smtp_username:
                         server.login(
                             self._settings.smtp_username,
                             self._settings.smtp_password or "",
                         )
+
                     server.send_message(message)
+
         except Exception as exc:
-            raise EmailDeliveryError("Failed to deliver password reset email via SMTP.") from exc
+            raise EmailDeliveryError(
+                "Failed to deliver password reset email via SMTP."
+            ) from exc
 
 
 class ResendEmailProvider:
@@ -175,28 +190,124 @@ class ResendEmailProvider:
         )
 
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
+            with urllib.request.urlopen(request, timeout=20) as response:
                 if response.status < 200 or response.status >= 300:
                     raise EmailDeliveryError(
-                        f"Email provider returned HTTP {response.status}."
+                        f"Resend returned HTTP {response.status}."
                     )
+
         except urllib.error.URLError as exc:
-            raise EmailDeliveryError("Failed to deliver password reset email via Resend.") from exc
+            raise EmailDeliveryError(
+                "Failed to deliver password reset email via Resend."
+            ) from exc
+
         except EmailDeliveryError:
             raise
+
         except Exception as exc:
-            raise EmailDeliveryError("Failed to deliver password reset email via Resend.") from exc
+            raise EmailDeliveryError(
+                "Failed to deliver password reset email via Resend."
+            ) from exc
 
 
-def get_email_provider(settings: Optional[EmailSettings] = None) -> EmailProvider:
-    """Return the configured email provider, or raise if email delivery is disabled."""
+class GoogleAppsScriptEmailProvider:
+    """Deliver password-reset emails through Google Apps Script and Gmail."""
+
+    def __init__(self, settings: EmailSettings) -> None:
+        self._settings = settings
+
+    def send_password_reset_email(
+        self,
+        *,
+        to_email: str,
+        reset_token: str,
+        expires_minutes: int,
+        reset_url_base: Optional[str] = None,
+    ) -> None:
+        if not self._settings.apps_script_url:
+            raise EmailDeliveryNotConfigured(
+                "Google Apps Script URL is not configured."
+            )
+
+        if not self._settings.bridge_secret:
+            raise EmailDeliveryNotConfigured(
+                "Google Apps Script bridge secret is not configured."
+            )
+
+        payload = json.dumps(
+            {
+                "secret": self._settings.bridge_secret,
+                "to_email": to_email,
+                "reset_token": reset_token,
+                "expires_minutes": expires_minutes,
+                "reset_url_base": reset_url_base or "",
+            }
+        ).encode("utf-8")
+
+        request = urllib.request.Request(
+            self._settings.apps_script_url,
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+
+        try:
+            # Apps Script may redirect its response to a Google-hosted URL.
+            # urllib follows the redirect and reads the final response.
+            with urllib.request.urlopen(request, timeout=30) as response:
+                response_body = response.read().decode("utf-8")
+
+                if response.status < 200 or response.status >= 300:
+                    raise EmailDeliveryError(
+                        f"Google Apps Script returned HTTP {response.status}."
+                    )
+
+            try:
+                result = json.loads(response_body)
+            except json.JSONDecodeError as exc:
+                raise EmailDeliveryError(
+                    "Google Apps Script returned an unexpected response. "
+                    "Check the web app deployment and access settings."
+                ) from exc
+
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                raise EmailDeliveryError(
+                    "Google Apps Script did not confirm email delivery."
+                )
+
+        except urllib.error.HTTPError as exc:
+            raise EmailDeliveryError(
+                f"Google Apps Script returned HTTP {exc.code}."
+            ) from exc
+
+        except urllib.error.URLError as exc:
+            raise EmailDeliveryError(
+                "Could not connect to the Google Apps Script email service."
+            ) from exc
+
+        except EmailDeliveryError:
+            raise
+
+        except Exception as exc:
+            raise EmailDeliveryError(
+                "Failed to deliver password reset email through Google Apps Script."
+            ) from exc
+
+
+def get_email_provider(
+    settings: Optional[EmailSettings] = None,
+) -> EmailProvider:
+    """Return the configured email provider."""
 
     resolved = settings if settings is not None else get_email_settings()
 
     if resolved.provider == EMAIL_PROVIDER_NONE:
         raise EmailDeliveryNotConfigured(
-            "No email provider is configured. Set SIGNLINGO_EMAIL_PROVIDER to "
-            "'smtp' or 'resend' along with provider credentials."
+            "No email provider is configured. Set SIGNLINGO_EMAIL_PROVIDER "
+            "to 'smtp', 'resend', or 'google_apps_script'."
         )
 
     if resolved.provider == EMAIL_PROVIDER_SMTP:
@@ -205,4 +316,9 @@ def get_email_provider(settings: Optional[EmailSettings] = None) -> EmailProvide
     if resolved.provider == EMAIL_PROVIDER_RESEND:
         return ResendEmailProvider(resolved)
 
-    raise EmailDeliveryNotConfigured(f"Unsupported email provider '{resolved.provider}'.")
+    if resolved.provider == EMAIL_PROVIDER_GOOGLE_APPS_SCRIPT:
+        return GoogleAppsScriptEmailProvider(resolved)
+
+    raise EmailDeliveryNotConfigured(
+        f"Unsupported email provider '{resolved.provider}'."
+    )

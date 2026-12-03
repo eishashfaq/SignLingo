@@ -36,6 +36,7 @@ yarn-error.*
 .env
 .env.*
 !.env.example
+!.env.production.example
 *.env.local
 
 # Python virtual environments
@@ -68,9 +69,11 @@ dist/
 
 # TypeScript
 *.tsbuildinfo
+
 # WLASL video datasets - keep locally, do not upload publicly yet
 /assets/videos/source/
 /assets/videos/library/
+
 # Design reference archives - keep locally
 /assets/images/*.pdf
 /assets/images/*.zip

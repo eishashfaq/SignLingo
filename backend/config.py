@@ -32,22 +32,32 @@ EMAIL_PROVIDER_VARIABLE = "SIGNLINGO_EMAIL_PROVIDER"
 EMAIL_FROM_VARIABLE = "SIGNLINGO_EMAIL_FROM"
 PASSWORD_RESET_EXPIRE_MINUTES_VARIABLE = "SIGNLINGO_PASSWORD_RESET_EXPIRE_MINUTES"
 PASSWORD_RESET_URL_BASE_VARIABLE = "SIGNLINGO_PASSWORD_RESET_URL_BASE"
+
 SMTP_HOST_VARIABLE = "SIGNLINGO_SMTP_HOST"
 SMTP_PORT_VARIABLE = "SIGNLINGO_SMTP_PORT"
 SMTP_USERNAME_VARIABLE = "SIGNLINGO_SMTP_USERNAME"
 SMTP_PASSWORD_VARIABLE = "SIGNLINGO_SMTP_PASSWORD"
 SMTP_USE_TLS_VARIABLE = "SIGNLINGO_SMTP_USE_TLS"
 SMTP_USE_SSL_VARIABLE = "SIGNLINGO_SMTP_USE_SSL"
+
 RESEND_API_KEY_VARIABLE = "SIGNLINGO_RESEND_API_KEY"
+
+# Google Apps Script email bridge
+APPS_SCRIPT_URL_VARIABLE = "SIGNLINGO_APPS_SCRIPT_URL"
+BRIDGE_SECRET_VARIABLE = "SIGNLINGO_BRIDGE_SECRET"
 
 EMAIL_PROVIDER_NONE = "none"
 EMAIL_PROVIDER_SMTP = "smtp"
 EMAIL_PROVIDER_RESEND = "resend"
+EMAIL_PROVIDER_GOOGLE_APPS_SCRIPT = "google_apps_script"
+
 VALID_EMAIL_PROVIDERS = {
     EMAIL_PROVIDER_NONE,
     EMAIL_PROVIDER_SMTP,
     EMAIL_PROVIDER_RESEND,
+    EMAIL_PROVIDER_GOOGLE_APPS_SCRIPT,
 }
+
 DEFAULT_PASSWORD_RESET_EXPIRE_MINUTES = 30
 DEFAULT_SMTP_PORT = 587
 
@@ -86,6 +96,8 @@ class EmailSettings:
     smtp_use_tls: bool
     smtp_use_ssl: bool
     resend_api_key: Optional[str]
+    apps_script_url: Optional[str]
+    bridge_secret: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -233,7 +245,6 @@ def _read_database_url(environment: str) -> str:
 
 def get_database_url() -> str:
     """Return the validated PostgreSQL URL without loading unrelated settings."""
-
     return _read_database_url(_read_environment())
 
 
@@ -289,7 +300,6 @@ def _read_jwt_secret(environment: str) -> str:
 
 def get_auth_settings() -> AuthSettings:
     """Return validated JWT and token-expiry settings."""
-
     environment = _read_environment()
 
     return AuthSettings(
@@ -350,18 +360,25 @@ def get_email_settings() -> EmailSettings:
         )
 
     from_address = _read_optional_str(EMAIL_FROM_VARIABLE)
+
     reset_expire_minutes = _read_positive_int(
         PASSWORD_RESET_EXPIRE_MINUTES_VARIABLE,
         DEFAULT_PASSWORD_RESET_EXPIRE_MINUTES,
     )
+
     reset_url_base = _read_optional_str(PASSWORD_RESET_URL_BASE_VARIABLE)
+
     smtp_host = _read_optional_str(SMTP_HOST_VARIABLE)
     smtp_port = _read_positive_int(SMTP_PORT_VARIABLE, DEFAULT_SMTP_PORT)
     smtp_username = _read_optional_str(SMTP_USERNAME_VARIABLE)
     smtp_password = _read_optional_str(SMTP_PASSWORD_VARIABLE)
     smtp_use_tls = _read_bool(SMTP_USE_TLS_VARIABLE, True)
     smtp_use_ssl = _read_bool(SMTP_USE_SSL_VARIABLE, False)
+
     resend_api_key = _read_optional_str(RESEND_API_KEY_VARIABLE)
+
+    apps_script_url = _read_optional_str(APPS_SCRIPT_URL_VARIABLE)
+    bridge_secret = _read_optional_str(BRIDGE_SECRET_VARIABLE)
 
     if provider != EMAIL_PROVIDER_NONE and not from_address:
         raise RuntimeError(
@@ -372,17 +389,46 @@ def get_email_settings() -> EmailSettings:
     if provider == EMAIL_PROVIDER_SMTP:
         if not smtp_host:
             raise RuntimeError(
-                f"{SMTP_HOST_VARIABLE} is required when {EMAIL_PROVIDER_VARIABLE}='smtp'."
+                f"{SMTP_HOST_VARIABLE} is required when "
+                f"{EMAIL_PROVIDER_VARIABLE}='smtp'."
             )
+
         if smtp_use_tls and smtp_use_ssl:
             raise RuntimeError(
-                f"{SMTP_USE_TLS_VARIABLE} and {SMTP_USE_SSL_VARIABLE} cannot both be true."
+                f"{SMTP_USE_TLS_VARIABLE} and {SMTP_USE_SSL_VARIABLE} "
+                "cannot both be true."
             )
 
     if provider == EMAIL_PROVIDER_RESEND and not resend_api_key:
         raise RuntimeError(
-            f"{RESEND_API_KEY_VARIABLE} is required when {EMAIL_PROVIDER_VARIABLE}='resend'."
+            f"{RESEND_API_KEY_VARIABLE} is required when "
+            f"{EMAIL_PROVIDER_VARIABLE}='resend'."
         )
+
+    if provider == EMAIL_PROVIDER_GOOGLE_APPS_SCRIPT:
+        if not apps_script_url:
+            raise RuntimeError(
+                f"{APPS_SCRIPT_URL_VARIABLE} is required when "
+                f"{EMAIL_PROVIDER_VARIABLE}='google_apps_script'."
+            )
+
+        if not bridge_secret:
+            raise RuntimeError(
+                f"{BRIDGE_SECRET_VARIABLE} is required when "
+                f"{EMAIL_PROVIDER_VARIABLE}='google_apps_script'."
+            )
+
+        parsed_url = urlparse(apps_script_url)
+
+        if (
+            parsed_url.scheme != "https"
+            or parsed_url.hostname != "script.google.com"
+            or not parsed_url.path.startswith("/macros/s/")
+        ):
+            raise RuntimeError(
+                f"{APPS_SCRIPT_URL_VARIABLE} must be a valid HTTPS "
+                "Google Apps Script web app URL."
+            )
 
     return EmailSettings(
         provider=provider,
@@ -396,6 +442,8 @@ def get_email_settings() -> EmailSettings:
         smtp_use_tls=smtp_use_tls,
         smtp_use_ssl=smtp_use_ssl,
         resend_api_key=resend_api_key,
+        apps_script_url=apps_script_url,
+        bridge_secret=bridge_secret,
     )
 
 
@@ -412,7 +460,6 @@ def get_backend_settings() -> BackendSettings:
         )
     elif environment == PRODUCTION_ENVIRONMENT:
         # Native Android clients do not require browser CORS permission.
-        # An empty allowlist disables cross-origin browser access.
         origins = ()
     else:
         origins = DEVELOPMENT_CORS_ORIGINS
