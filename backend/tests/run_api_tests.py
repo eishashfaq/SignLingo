@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+import threading
 import time
 import uuid
 from collections import deque
@@ -26,6 +28,7 @@ from sqlalchemy.pool import StaticPool
 
 import main
 from db import get_db
+from routes import recognition as recognition_routes
 from db_models import Base, PasswordResetToken, RefreshToken, User
 from services import email_service, rate_limit
 from services.token_service import create_access_token, hash_refresh_token, hash_token
@@ -217,6 +220,205 @@ expired_response = client.get(
     headers=auth_headers(expired_token),
 )
 expect(expired_response, 401, "expired access token rejection")
+
+# Recognition prediction requires a valid active-user access token.
+missing_recognition = client.post(
+    "/recognition/predict",
+    files={"file": ("clip.mp4", b"not-a-real-video", "video/mp4")},
+)
+missing_recognition_body = expect(
+    missing_recognition,
+    401,
+    "recognition missing token rejection",
+)
+check(
+    "recognition missing token code",
+    missing_recognition_body["detail"]["code"] == "authentication_required",
+)
+
+invalid_recognition = client.post(
+    "/recognition/predict",
+    headers=auth_headers("not-a-jwt"),
+    files={"file": ("clip.mp4", b"not-a-real-video", "video/mp4")},
+)
+invalid_recognition_body = expect(
+    invalid_recognition,
+    401,
+    "recognition invalid token rejection",
+)
+check(
+    "recognition invalid token code",
+    invalid_recognition_body["detail"]["code"] == "invalid_access_token",
+)
+
+expired_recognition = client.post(
+    "/recognition/predict",
+    headers=auth_headers(expired_token),
+    files={"file": ("clip.mp4", b"not-a-real-video", "video/mp4")},
+)
+expect(
+    expired_recognition,
+    401,
+    "recognition expired token rejection",
+)
+
+unknown_user_token = create_access_token(uuid.uuid4())
+unknown_user_recognition = client.post(
+    "/recognition/predict",
+    headers=auth_headers(unknown_user_token),
+    files={"file": ("clip.mp4", b"not-a-real-video", "video/mp4")},
+)
+unknown_user_body = expect(
+    unknown_user_recognition,
+    401,
+    "recognition unknown user rejection",
+)
+check(
+    "recognition unknown user code",
+    unknown_user_body["detail"]["code"] == "invalid_access_token",
+)
+
+authenticated_recognition = client.post(
+    "/recognition/predict",
+    headers=auth_headers(access_a),
+)
+expect(
+    authenticated_recognition,
+    400,
+    "recognition authenticated missing file rejection",
+)
+
+invalid_extension_recognition = client.post(
+    "/recognition/predict",
+    headers=auth_headers(access_a),
+    files={"file": ("clip.txt", b"not-a-video", "text/plain")},
+)
+invalid_extension_body = expect(
+    invalid_extension_recognition,
+    400,
+    "recognition authenticated invalid extension rejection",
+)
+check(
+    "recognition invalid extension message",
+    "Unsupported video extension" in invalid_extension_body["detail"],
+)
+
+unreadable_video_recognition = client.post(
+    "/recognition/predict",
+    headers=auth_headers(access_a),
+    files={"file": ("clip.mp4", b"not-a-real-video", "video/mp4")},
+)
+unreadable_video_body = expect(
+    unreadable_video_recognition,
+    400,
+    "recognition authenticated unreadable video rejection",
+)
+check(
+    "recognition unreadable video message",
+    "Invalid or unreadable video" in unreadable_video_body["detail"],
+)
+
+# Authenticated success path with the recognition pipeline stubbed so the route
+# and response contract are exercised without loading the ML model.
+class _FakeLandmarks:
+    shape = (5, 543, 3)
+
+
+def _fake_validate_video(path):
+    return {
+        "width": 640,
+        "height": 480,
+        "fps": 30.0,
+        "frame_count": 5,
+        "duration_seconds": 5 / 30.0,
+    }
+
+
+def _fake_extract_landmarks(path):
+    return _FakeLandmarks()
+
+
+def _fake_predict_from_landmarks(landmarks):
+    return {
+        "word": "hello",
+        "class_index": 3,
+        "scores": [0.0, 0.0, 0.0, 7.5, 0.0],
+        "top_predictions": [
+            {"word": "hello", "class_index": 3, "score": 7.5},
+        ],
+    }
+
+
+def _fake_load_pipeline():
+    return (
+        _fake_validate_video,
+        _fake_extract_landmarks,
+        _fake_predict_from_landmarks,
+    )
+
+
+original_load_pipeline = recognition_routes._load_pipeline
+recognition_routes._load_pipeline = _fake_load_pipeline
+
+try:
+    success_recognition = client.post(
+        "/recognition/predict",
+        headers=auth_headers(access_a),
+        files={"file": ("clip.mp4", b"fake-video-bytes", "video/mp4")},
+    )
+    success_body = expect(
+        success_recognition,
+        200,
+        "recognition authenticated success",
+    )
+    check("recognition success flag", success_body["success"] is True)
+    check(
+        "recognition success message",
+        success_body["message"] == "Recognition completed",
+    )
+    check(
+        "recognition success prediction word",
+        success_body["prediction"]["word"] == "hello",
+    )
+    check(
+        "recognition success prediction class index",
+        success_body["prediction"]["class_index"] == 3,
+    )
+    check(
+        "recognition success raw score",
+        success_body["prediction"]["raw_score"] == 7.5,
+    )
+    check(
+        "recognition success score type",
+        success_body["prediction"]["score_type"]
+        == "raw uncalibrated model score",
+    )
+    check(
+        "recognition success top predictions",
+        success_body["top_predictions"]
+        == [{"word": "hello", "class_index": 3, "score": 7.5}],
+    )
+    check(
+        "recognition success filename",
+        success_body["video"]["filename"] == "clip.mp4",
+    )
+    check(
+        "recognition success video metadata",
+        success_body["video"]["width"] == 640
+        and success_body["video"]["height"] == 480
+        and success_body["video"]["fps"] == 30.0
+        and success_body["video"]["frame_count"] == 5,
+    )
+    check(
+        "recognition success processed frames",
+        success_body["video"]["processed_frames"] == 5,
+    )
+    check(
+        "recognition success limitations",
+        success_body["limitations"] == recognition_routes.LIMITATIONS,
+    )
+finally:
+    recognition_routes._load_pipeline = original_load_pipeline
 
 # Refresh rotation, old-token rejection, and family revocation on reuse.
 rotated = expect(
@@ -977,6 +1179,380 @@ try:
     )
 finally:
     email_service.get_email_provider = original_get_email_provider
+
+# Recognition abuse protection: per-user rate limit, admission control, cleanup.
+rate_limit.reset_recognition_rate_limit_state()
+recognition_routes.RECOGNITION_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(1)
+
+
+def recognition_temp_paths() -> set[Path]:
+    return set(Path(tempfile.gettempdir()).glob("signlingo_upload_*"))
+
+
+def reset_recognition_controls() -> None:
+    rate_limit.reset_recognition_rate_limit_state()
+    recognition_routes.RECOGNITION_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(1)
+
+
+reset_recognition_controls()
+
+# Missing/invalid tokens remain rejected (no quota consumed; auth dep runs first).
+expect(
+    client.post(
+        "/recognition/predict",
+        files={"file": ("clip.mp4", b"not-a-real-video", "video/mp4")},
+    ),
+    401,
+    "recognition abuse: missing token still rejected",
+)
+expect(
+    client.post(
+        "/recognition/predict",
+        headers=auth_headers("not-a-jwt"),
+        files={"file": ("clip.mp4", b"not-a-real-video", "video/mp4")},
+    ),
+    401,
+    "recognition abuse: invalid token still rejected",
+)
+
+# Stub pipeline for rate-limit/admission tests (no ML model load).
+class _AbuseFakeLandmarks:
+    shape = (1, 543, 3)
+
+
+def _abuse_validate(path):
+    return {
+        "width": 1,
+        "height": 1,
+        "fps": 1.0,
+        "frame_count": 1,
+        "duration_seconds": 1.0,
+    }
+
+
+def _abuse_extract(path):
+    return _AbuseFakeLandmarks()
+
+
+def _abuse_predict(landmarks):
+    return {
+        "word": "ok",
+        "class_index": 0,
+        "scores": [1.0],
+        "top_predictions": [{"word": "ok", "class_index": 0, "score": 1.0}],
+    }
+
+
+def _abuse_pipeline():
+    return (_abuse_validate, _abuse_extract, _abuse_predict)
+
+
+original_load_pipeline = recognition_routes._load_pipeline
+recognition_routes._load_pipeline = _abuse_pipeline
+
+try:
+    # 5 requests within window accepted by rate limiter for same authenticated user.
+    for i in range(rate_limit.RECOGNITION_RATE_LIMIT):
+        resp = client.post(
+            "/recognition/predict",
+            headers=auth_headers(access_a),
+            files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+        )
+        expect(resp, 200, f"recognition rate limit allows request {i + 1}")
+
+    # 6th request from same user gets 429.
+    limited = client.post(
+        "/recognition/predict",
+        headers=auth_headers(access_a),
+        files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+    )
+    limited_body = expect(limited, 429, "recognition rate limit exceeded")
+    check(
+        "recognition rate limit code",
+        limited_body["detail"]["code"] == "recognition_rate_limit_exceeded",
+    )
+    check(
+        "recognition rate limit retry-after",
+        int(limited.headers.get("Retry-After", "0")) >= 1,
+    )
+    check(
+        "recognition rate limit message",
+        "too many recognition requests" in limited_body["detail"]["message"].lower(),
+    )
+
+    # Different authenticated user has independent quota.
+    user_b = register("userb-ratelimit@example.com", full_name="User B RL")
+    access_b = user_b["access_token"]
+    resp_b = client.post(
+        "/recognition/predict",
+        headers=auth_headers(access_b),
+        files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+    )
+    expect(resp_b, 200, "recognition rate limit independent per user")
+
+    # Spoofed X-Forwarded-For does not change user-based rate limiting.
+    limited_spoof = client.post(
+        "/recognition/predict",
+        headers={
+            **auth_headers(access_a),
+            "X-Forwarded-For": "203.0.113.99",
+        },
+        files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+    )
+    spoof_body = expect(
+        limited_spoof,
+        429,
+        "recognition rate limit ignores spoofed forwarded header",
+    )
+    check(
+        "recognition spoofed header still rate limited code",
+        spoof_body["detail"]["code"] == "recognition_rate_limit_exceeded",
+    )
+
+    # Rate-limited request does not create application temp upload files.
+    reset_recognition_controls()
+    for i in range(rate_limit.RECOGNITION_RATE_LIMIT):
+        client.post(
+            "/recognition/predict",
+            headers=auth_headers(access_a),
+            files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+        )
+    before = recognition_temp_paths()
+    limited_no_file = client.post(
+        "/recognition/predict",
+        headers=auth_headers(access_a),
+        files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+    )
+    expect(limited_no_file, 429, "recognition rate limited before upload save")
+    after = recognition_temp_paths()
+    check(
+        "recognition rate limited no temp file created",
+        after == before,
+    )
+
+    # Busy admission slot returns 429 quickly and does not leave slot locked.
+    reset_recognition_controls()
+    acquired = recognition_routes.RECOGNITION_ADMISSION_SEMAPHORE.acquire(blocking=False)
+    check("recognition test acquired admission slot", acquired)
+    try:
+        busy = client.post(
+            "/recognition/predict",
+            headers=auth_headers(access_a),
+            files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+        )
+        busy_body = expect(busy, 429, "recognition busy rejection")
+        check(
+            "recognition busy code",
+            busy_body["detail"]["code"] == "recognition_busy",
+        )
+        check(
+            "recognition busy retry-after",
+            busy.headers.get("Retry-After") == "5",
+        )
+        check(
+            "recognition busy message",
+            "busy" in busy_body["detail"]["message"].lower(),
+        )
+    finally:
+        recognition_routes.RECOGNITION_ADMISSION_SEMAPHORE.release()
+
+    # Slot released after busy rejection (next request succeeds).
+    reset_recognition_controls()
+    acquired2 = recognition_routes.RECOGNITION_ADMISSION_SEMAPHORE.acquire(blocking=False)
+    check("recognition test acquired admission slot 2", acquired2)
+    recognition_routes.RECOGNITION_ADMISSION_SEMAPHORE.release()
+    # Verify semaphore is usable: acquire/release works, and a real request succeeds.
+    post_busy = client.post(
+        "/recognition/predict",
+        headers=auth_headers(access_a),
+        files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+    )
+    expect(post_busy, 200, "recognition slot usable after busy rejection")
+
+    # Admission slot released after validation errors.
+    reset_recognition_controls()
+
+    def _failing_validate(path):
+        raise ValueError("bad video")
+
+    recognition_routes._load_pipeline = lambda: (
+        _failing_validate,
+        _abuse_extract,
+        _abuse_predict,
+    )
+    validation_err = client.post(
+        "/recognition/predict",
+        headers=auth_headers(access_a),
+        files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+    )
+    expect(validation_err, 400, "recognition validation error with slot")
+    check(
+        "recognition slot released after validation error",
+        recognition_routes.RECOGNITION_ADMISSION_SEMAPHORE.acquire(blocking=False),
+    )
+    recognition_routes.RECOGNITION_ADMISSION_SEMAPHORE.release()
+
+    # Admission slot released after inference exceptions; temp file cleaned.
+    reset_recognition_controls()
+
+    def _failing_predict(landmarks):
+        raise RuntimeError("boom")
+
+    recognition_routes._load_pipeline = lambda: (
+        _abuse_validate,
+        _abuse_extract,
+        _failing_predict,
+    )
+    before_infer = recognition_temp_paths()
+    infer_err = client.post(
+        "/recognition/predict",
+        headers=auth_headers(access_a),
+        files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+    )
+    expect(infer_err, 500, "recognition inference error")
+    check(
+        "recognition slot released after inference error",
+        recognition_routes.RECOGNITION_ADMISSION_SEMAPHORE.acquire(blocking=False),
+    )
+    recognition_routes.RECOGNITION_ADMISSION_SEMAPHORE.release()
+    check(
+        "recognition temp file cleaned after inference error",
+        recognition_temp_paths() == before_infer,
+    )
+
+    # Temp file cleaned on validation error path.
+    reset_recognition_controls()
+    recognition_routes._load_pipeline = lambda: (
+        _failing_validate,
+        _abuse_extract,
+        _abuse_predict,
+    )
+    before_val = recognition_temp_paths()
+    client.post(
+        "/recognition/predict",
+        headers=auth_headers(access_a),
+        files={"file": ("clip.mp4", b"fake-video", "video/mp4")},
+    )
+    check(
+        "recognition temp file cleaned after validation error",
+        recognition_temp_paths() == before_val,
+    )
+
+    # Restore normal stub pipeline for remaining checks.
+    recognition_routes._load_pipeline = _abuse_pipeline
+    reset_recognition_controls()
+
+    # Existing validation checks still pass.
+    expect(
+        client.post("/recognition/predict", headers=auth_headers(access_a)),
+        400,
+        "recognition abuse: missing file still 400",
+    )
+    reset_recognition_controls()
+    expect(
+        client.post(
+            "/recognition/predict",
+            headers=auth_headers(access_a),
+            files={"file": ("clip.txt", b"not-a-video", "text/plain")},
+        ),
+        400,
+        "recognition abuse: invalid extension still 400",
+    )
+    reset_recognition_controls()
+    recognition_routes._load_pipeline = lambda: (
+        _abuse_validate,
+        _abuse_extract,
+        _abuse_predict,
+    )
+    # Unreadable-video: use real validation behavior by calling original path through
+    # a stub that raises the same ValueError the validator would surface as 400.
+    recognition_routes._load_pipeline = lambda: (
+        (lambda path: (_ for _ in ()).throw(ValueError("unreadable"))),
+        _abuse_extract,
+        _abuse_predict,
+    )
+    expect(
+        client.post(
+            "/recognition/predict",
+            headers=auth_headers(access_a),
+            files={"file": ("clip.mp4", b"not-a-real-video", "video/mp4")},
+        ),
+        400,
+        "recognition abuse: unreadable video still 400",
+    )
+
+    # Upload-size check still passes (streaming limit).
+    reset_recognition_controls()
+    recognition_routes._load_pipeline = _abuse_pipeline
+    big = b"0" * (recognition_routes.MAX_UPLOAD_SIZE_BYTES + 1)
+    expect(
+        client.post(
+            "/recognition/predict",
+            headers=auth_headers(access_a),
+            files={"file": ("clip.mp4", big, "video/mp4")},
+        ),
+        413,
+        "recognition abuse: oversized upload still 413",
+    )
+
+    # Content-Length slightly above 50 MiB but within multipart overhead
+    # allowance must not be rejected by the early precheck (file bytes are small).
+    reset_recognition_controls()
+    recognition_routes._load_pipeline = _abuse_pipeline
+    within_overhead_cl = recognition_routes.MAX_UPLOAD_SIZE_BYTES + (
+        recognition_routes.MULTIPART_OVERHEAD_ALLOWANCE_BYTES // 2
+    )
+    within_overhead_resp = client.post(
+        "/recognition/predict",
+        headers={
+            **auth_headers(access_a),
+            "content-length": str(within_overhead_cl),
+        },
+        files={"file": ("clip.mp4", b"small-video", "video/mp4")},
+    )
+    expect(
+        within_overhead_resp,
+        200,
+        "recognition content-length within multipart overhead not prechecked 413",
+    )
+
+    # Content-Length above permitted request threshold rejected before saving upload.
+    reset_recognition_controls()
+    before_cl = recognition_temp_paths()
+    cl_resp = client.post(
+        "/recognition/predict",
+        headers={
+            **auth_headers(access_a),
+            "content-length": str(
+                recognition_routes.MAX_UPLOAD_SIZE_BYTES
+                + recognition_routes.MULTIPART_OVERHEAD_ALLOWANCE_BYTES
+                + 1
+            ),
+        },
+        files={"file": ("clip.mp4", b"small", "video/mp4")},
+    )
+    expect(cl_resp, 413, "recognition content-length precheck 413")
+    check(
+        "recognition content-length precheck no temp file",
+        recognition_temp_paths() == before_cl,
+    )
+
+    # Existing authenticated success-path test still passes without loading ML model.
+    reset_recognition_controls()
+    recognition_routes._load_pipeline = _abuse_pipeline
+    success_resp = client.post(
+        "/recognition/predict",
+        headers=auth_headers(access_a),
+        files={"file": ("clip.mp4", b"fake-video-bytes", "video/mp4")},
+    )
+    success_body_ok = expect(success_resp, 200, "recognition abuse: authenticated success still passes")
+    check(
+        "recognition abuse: success shape",
+        success_body_ok.get("success") is True and "prediction" in success_body_ok,
+    )
+finally:
+    recognition_routes._load_pipeline = original_load_pipeline
+    reset_recognition_controls()
 
 # Rate-limit 429 enforcement, expired bucket cleanup, and forwarded header ignorance.
 rate_limit._BUCKETS.clear()

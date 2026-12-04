@@ -5,8 +5,13 @@ import threading
 from pathlib import Path
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+
+from db_models.user import User
+from dependencies import get_current_user
+from errors import api_error
+from services.rate_limit import enforce_recognition_rate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -17,10 +22,15 @@ router = APIRouter(
 
 MAX_UPLOAD_SIZE_BYTES = 50 * 1024 * 1024
 READ_CHUNK_BYTES = 1024 * 1024
+# Content-Length includes multipart boundaries/headers, not just the video file.
+# Allow a bounded overhead so valid near-limit files are not falsely rejected;
+# _save_upload_bounded() remains the strict authoritative 50 MiB file-size cap.
+MULTIPART_OVERHEAD_ALLOWANCE_BYTES = 1 * 1024 * 1024
 
-# CPU-heavy recognition work is serialized to match the single-worker VPS plan
-# and to avoid oversubscribing CPU/RAM with parallel MediaPipe instances.
-RECOGNITION_PIPELINE_SEMAPHORE = threading.BoundedSemaphore(1)
+# Non-blocking admission control: at most one recognition request may hold the
+# application-level slot for upload saving and inference at a time.
+RECOGNITION_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(1)
+RECOGNITION_BUSY_RETRY_AFTER_SECONDS = 5
 
 ALLOWED_EXTENSIONS = {
     ".mp4",
@@ -195,10 +205,9 @@ def _predict(landmarks) -> dict:
 
 
 def _run_recognition_pipeline(path: Path):
-    with RECOGNITION_PIPELINE_SEMAPHORE:
-        metadata = _validate_video(path)
-        landmarks = _extract_landmarks(path)
-        prediction = _predict(landmarks)
+    metadata = _validate_video(path)
+    landmarks = _extract_landmarks(path)
+    prediction = _predict(landmarks)
 
     return metadata, landmarks, prediction
 
@@ -298,18 +307,55 @@ def _build_response(filename: str, metadata: dict, landmarks, prediction: dict) 
 
 @router.post("/predict")
 async def predict_video(
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_user)],
     file: Annotated[Optional[UploadFile], File()] = None,
 ) -> dict:
     if file is None:
         raise HTTPException(status_code=400, detail="A video upload is required.")
 
     display_name = _display_filename(file.filename)
+
+    # Per-user, per-process sliding window (5 req / 10 min). Applied before
+    # saving the upload so rejected requests do not consume temp disk.
+    # Busy/admission rejections happen after this check and intentionally consume
+    # quota to discourage retry-hammering while the service is saturated.
+    enforce_recognition_rate_limit(current_user.id)
+
+    extension = _upload_extension(display_name)
+
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_length = int(content_length)
+        except ValueError:
+            declared_length = None
+
+        # Compare against file limit + bounded multipart overhead; the actual
+        # saved video bytes are still strictly capped by _save_upload_bounded().
+        max_request_bytes = MAX_UPLOAD_SIZE_BYTES + MULTIPART_OVERHEAD_ALLOWANCE_BYTES
+        if declared_length is not None and declared_length > max_request_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    "Uploaded video exceeds the maximum size of "
+                    f"{MAX_UPLOAD_SIZE_BYTES} bytes."
+                ),
+            )
+
+    acquired = RECOGNITION_ADMISSION_SEMAPHORE.acquire(blocking=False)
+    if not acquired:
+        raise api_error(
+            429,
+            "recognition_busy",
+            "The recognition service is temporarily busy. Please try again shortly.",
+            headers={"Retry-After": str(RECOGNITION_BUSY_RETRY_AFTER_SECONDS)},
+        )
+
     temp_path: Optional[Path] = None
 
     try:
         try:
-            extension = _upload_extension(display_name)
-
             with tempfile.NamedTemporaryFile(
                 mode="wb",
                 prefix="signlingo_upload_",
@@ -344,3 +390,4 @@ async def predict_video(
             _delete_temp_file(temp_path)
 
         await _close_upload(file)
+        RECOGNITION_ADMISSION_SEMAPHORE.release()

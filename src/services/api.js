@@ -482,34 +482,65 @@ export async function clearHistory() {
   });
 }
 
+async function sendRecognitionRequest(videoFile, accessToken) {
+  const formData = new FormData();
+  formData.append('file', videoFile);
+
+  let response;
+
+  try {
+    response = await expoFetch(buildMainApiUrl('/recognition/predict'), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: formData,
+    });
+  } catch {
+    throw new ApiError(
+      'Unable to reach the SignLingo server for sign recognition. Check your connection and API URL.',
+      { status: 0, code: 'network_error' }
+    );
+  }
+
+  const data = await parseJsonSafe(response);
+
+  if (!response.ok) {
+    const { code, message } = extractErrorInfo(data, response.status);
+    throw new ApiError(message, {
+      status: response.status,
+      code,
+      data,
+    });
+  }
+
+  return data;
+}
+
 // Upload a recorded video to the Main backend for sign recognition.
 export async function recognizeSign(videoUri) {
   try {
     const videoFile = new File(videoUri);
 
-    const formData = new FormData();
-    formData.append('file', videoFile);
+    let { accessToken } = await getStoredTokens();
 
-    const response = await expoFetch(buildMainApiUrl('/recognition/predict'), {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-      },
-      body: formData,
-    });
-
-    const data = await parseJsonSafe(response);
-
-    if (!response.ok) {
-      const { code, message } = extractErrorInfo(data, response.status);
-      throw new ApiError(message, {
-        status: response.status,
-        code,
-        data,
-      });
+    if (!accessToken) {
+      accessToken = await refreshAccessToken();
     }
 
-    return data;
+    try {
+      return await sendRecognitionRequest(videoFile, accessToken);
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 401) {
+        throw error;
+      }
+
+      const nextAccessToken = await refreshAccessToken();
+
+      // Retry at most once; a second 401 is surfaced to the caller.
+      return await sendRecognitionRequest(videoFile, nextAccessToken);
+    }
   } catch (error) {
     if (error instanceof ApiError) {
       console.error('SignLingo Recognition Error:', error.message);
