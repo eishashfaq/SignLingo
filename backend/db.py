@@ -13,7 +13,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-from config import get_database_url
+from config import get_database_pool_settings, get_database_url
 
 _engine: Engine | None = None
 _SessionLocal: sessionmaker[Session] | None = None
@@ -26,14 +26,16 @@ class Base(DeclarativeBase):
 def _build_engine(database_url: str) -> Engine:
     """Create an engine with conservative pooling for a small VPS."""
 
+    pool = get_database_pool_settings()
+
     return create_engine(
         database_url,
         connect_args={"prepare_threshold": None},
         pool_pre_ping=True,
-        pool_size=5,
-        max_overflow=5,
-        pool_timeout=30,
-        pool_recycle=1800,
+        pool_size=pool.pool_size,
+        max_overflow=pool.max_overflow,
+        pool_timeout=pool.pool_timeout_seconds,
+        pool_recycle=pool.pool_recycle_seconds,
     )
 
 

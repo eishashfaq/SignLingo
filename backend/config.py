@@ -7,6 +7,10 @@ from urllib.parse import urlparse
 ENVIRONMENT_VARIABLE = "SIGNLINGO_ENV"
 CORS_ORIGINS_VARIABLE = "SIGNLINGO_CORS_ORIGINS"
 DATABASE_URL_VARIABLE = "SIGNLINGO_DATABASE_URL"
+DB_POOL_SIZE_VARIABLE = "SIGNLINGO_DB_POOL_SIZE"
+DB_MAX_OVERFLOW_VARIABLE = "SIGNLINGO_DB_MAX_OVERFLOW"
+DB_POOL_TIMEOUT_SECONDS_VARIABLE = "SIGNLINGO_DB_POOL_TIMEOUT_SECONDS"
+DB_POOL_RECYCLE_SECONDS_VARIABLE = "SIGNLINGO_DB_POOL_RECYCLE_SECONDS"
 
 DEVELOPMENT_ENVIRONMENT = "development"
 PRODUCTION_ENVIRONMENT = "production"
@@ -16,6 +20,11 @@ SUPPORTED_DATABASE_SCHEME = "postgresql+psycopg"
 DEVELOPMENT_DATABASE_URL = (
     f"{SUPPORTED_DATABASE_SCHEME}://localhost/signlingo"
 )
+
+DEFAULT_DB_POOL_SIZE = 1
+DEFAULT_DB_MAX_OVERFLOW = 1
+DEFAULT_DB_POOL_TIMEOUT_SECONDS = 15
+DEFAULT_DB_POOL_RECYCLE_SECONDS = 1800
 
 JWT_SECRET_VARIABLE = "SIGNLINGO_JWT_SECRET"
 ACCESS_TOKEN_EXPIRE_MINUTES_VARIABLE = "SIGNLINGO_ACCESS_TOKEN_EXPIRE_MINUTES"
@@ -101,11 +110,20 @@ class EmailSettings:
 
 
 @dataclass(frozen=True)
+class DatabasePoolSettings:
+    pool_size: int
+    max_overflow: int
+    pool_timeout_seconds: int
+    pool_recycle_seconds: int
+
+
+@dataclass(frozen=True)
 class BackendSettings:
     environment: str
     cors_allow_origins: Tuple[str, ...]
     cors_allow_credentials: bool
     database_url: str
+    db_pool: DatabasePoolSettings
     auth: AuthSettings
     email: EmailSettings
 
@@ -248,6 +266,26 @@ def get_database_url() -> str:
     return _read_database_url(_read_environment())
 
 
+def get_database_pool_settings() -> DatabasePoolSettings:
+    """Return validated database pool settings for small deployments."""
+
+    return DatabasePoolSettings(
+        pool_size=_read_positive_int(DB_POOL_SIZE_VARIABLE, DEFAULT_DB_POOL_SIZE),
+        max_overflow=_read_non_negative_int(
+            DB_MAX_OVERFLOW_VARIABLE,
+            DEFAULT_DB_MAX_OVERFLOW,
+        ),
+        pool_timeout_seconds=_read_positive_int(
+            DB_POOL_TIMEOUT_SECONDS_VARIABLE,
+            DEFAULT_DB_POOL_TIMEOUT_SECONDS,
+        ),
+        pool_recycle_seconds=_read_positive_int(
+            DB_POOL_RECYCLE_SECONDS_VARIABLE,
+            DEFAULT_DB_POOL_RECYCLE_SECONDS,
+        ),
+    )
+
+
 def _read_positive_int(variable_name: str, default: int) -> int:
     raw_value = os.getenv(variable_name)
 
@@ -264,6 +302,27 @@ def _read_positive_int(variable_name: str, default: int) -> int:
     if value <= 0:
         raise RuntimeError(
             f"{variable_name} must be a positive integer, got '{raw_value}'."
+        )
+
+    return value
+
+
+def _read_non_negative_int(variable_name: str, default: int) -> int:
+    raw_value = os.getenv(variable_name)
+
+    if raw_value is None or not raw_value.strip():
+        return default
+
+    try:
+        value = int(raw_value.strip())
+    except ValueError as exc:
+        raise RuntimeError(
+            f"{variable_name} must be a non-negative integer, got '{raw_value}'."
+        ) from exc
+
+    if value < 0:
+        raise RuntimeError(
+            f"{variable_name} must be a non-negative integer, got '{raw_value}'."
         )
 
     return value
@@ -452,6 +511,7 @@ def get_backend_settings() -> BackendSettings:
     database_url = get_database_url()
     auth = get_auth_settings()
     email = get_email_settings()
+    db_pool = get_database_pool_settings()
     configured_origins = _split_origins(os.getenv(CORS_ORIGINS_VARIABLE))
 
     if configured_origins:
@@ -471,6 +531,7 @@ def get_backend_settings() -> BackendSettings:
         cors_allow_origins=origins,
         cors_allow_credentials=bool(origins),
         database_url=database_url,
+        db_pool=db_pool,
         auth=auth,
         email=email,
     )

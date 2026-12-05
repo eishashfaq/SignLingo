@@ -1,0 +1,18 @@
+﻿# Lightweight Main Core runtime (no ML recognition)
+# Pinned to match existing backend/auth requirements for compatibility.
+fastapi==0.115.12
+starlette==0.46.2
+pydantic==2.14.4
+pydantic_core==2.50.5
+python-multipart==0.0.20
+uvicorn==0.34.2
+
+# Database runtime
+sqlalchemy==2.1.9
+psycopg[binary]==3.3.9
+alembic==1.20.1
+
+# Authentication/token validation runtime
+argon2-cffi==25.1.0
+PyJWT==2.15.1
+email-validator==2.4.0
