@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from db_models.password_reset_token import PasswordResetToken
     from db_models.profile import Profile
     from db_models.refresh_token import RefreshToken
+    from db_models.registration_email_otp import RegistrationEmailOtp
 
 
 class User(Base):
@@ -50,6 +51,18 @@ class User(Base):
         nullable=False,
         default=True,
         server_default=text("true"),
+    )
+    # Existing users are backfilled as verified by migration. New registrations
+    # must be created explicitly as unverified until OTP verification succeeds.
+    email_verified: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    email_verified_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -84,6 +97,11 @@ class User(Base):
         passive_deletes=True,
     )
     refresh_tokens: Mapped[list["RefreshToken"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    registration_email_otps: Mapped[list["RegistrationEmailOtp"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
         passive_deletes=True,
