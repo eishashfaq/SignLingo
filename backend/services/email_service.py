@@ -39,15 +39,6 @@ class EmailProvider(Protocol):
     ) -> None:
         """Deliver a password-reset email containing the single-use token."""
 
-    def send_registration_otp_email(
-        self,
-        *,
-        to_email: str,
-        otp_code: str,
-        expires_minutes: int,
-    ) -> None:
-        """Deliver a registration email-verification OTP."""
-
 
 def _build_reset_link(
     reset_url_base: Optional[str],
@@ -103,20 +94,6 @@ def _build_password_reset_body(
     return "\n".join(lines)
 
 
-def _build_registration_otp_body(*, otp_code: str, expires_minutes: int) -> str:
-    return "\n".join(
-        [
-            "Welcome to SignLingo.",
-            "",
-            "Use this verification code to confirm your email address and complete your registration:",
-            otp_code,
-            "",
-            f"This code expires in {expires_minutes} minutes and can only be used once.",
-            "If you did not create a SignLingo account, you can ignore this email.",
-        ]
-    )
-
-
 class SmtpEmailProvider:
     """Deliver password-reset emails via an external SMTP server."""
 
@@ -144,22 +121,6 @@ class SmtpEmailProvider:
             )
         )
         self._send_message(message, purpose="password reset")
-
-    def send_registration_otp_email(
-        self,
-        *,
-        to_email: str,
-        otp_code: str,
-        expires_minutes: int,
-    ) -> None:
-        message = EmailMessage()
-        message["Subject"] = "SignLingo Email Verification Code"
-        message["From"] = self._settings.from_address
-        message["To"] = to_email
-        message.set_content(
-            _build_registration_otp_body(otp_code=otp_code, expires_minutes=expires_minutes)
-        )
-        self._send_message(message, purpose="registration verification")
 
     def _send_message(self, message: EmailMessage, *, purpose: str) -> None:
         try:
@@ -227,20 +188,6 @@ class ResendEmailProvider:
                 reset_url_base=reset_url_base,
             ),
             purpose="password reset",
-        )
-
-    def send_registration_otp_email(
-        self,
-        *,
-        to_email: str,
-        otp_code: str,
-        expires_minutes: int,
-    ) -> None:
-        self._send(
-            to_email=to_email,
-            subject="SignLingo Email Verification Code",
-            body=_build_registration_otp_body(otp_code=otp_code, expires_minutes=expires_minutes),
-            purpose="registration verification",
         )
 
     def _send(self, *, to_email: str, subject: str, body: str, purpose: str) -> None:
@@ -335,36 +282,6 @@ class GoogleAppsScriptEmailProvider:
         ).encode("utf-8")
         self._post(payload, purpose="password reset")
 
-    def send_registration_otp_email(
-        self,
-        *,
-        to_email: str,
-        otp_code: str,
-        expires_minutes: int,
-    ) -> None:
-        if not self._settings.apps_script_url:
-            raise EmailDeliveryNotConfigured(
-                "Google Apps Script URL is not configured."
-            )
-
-        if not self._settings.bridge_secret:
-            raise EmailDeliveryNotConfigured(
-                "Google Apps Script bridge secret is not configured."
-            )
-
-        # Backward-compatible extension: add purpose + OTP fields.
-        # The deployed Apps Script must handle purpose='registration_otp'.
-        payload = json.dumps(
-            {
-                "secret": self._settings.bridge_secret,
-                "purpose": "registration_otp",
-                "to_email": to_email,
-                "otp_code": otp_code,
-                "expires_minutes": expires_minutes,
-            }
-        ).encode("utf-8")
-        self._post(payload, purpose="registration verification")
-
     def _post(self, payload: bytes, *, purpose: str) -> None:
         request = urllib.request.Request(
             self._settings.apps_script_url,
@@ -434,17 +351,6 @@ class DisabledEmailProvider:
         raise EmailDeliveryNotConfigured(
             "No email provider is configured. Set SIGNLINGO_EMAIL_PROVIDER "
             "to 'smtp', 'resend', or 'google_apps_script'."
-        )
-
-    def send_registration_otp_email(
-        self,
-        *,
-        to_email: str,
-        otp_code: str,
-        expires_minutes: int,
-    ) -> None:
-        raise EmailDeliveryNotConfigured(
-            "Email delivery is not configured. Please contact support."
         )
 
 
