@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hmac
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -10,11 +9,10 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from config import get_email_settings, get_registration_otp_settings
+from config import get_email_settings
 from db_models.password_reset_token import PasswordResetToken
 from db_models.profile import Profile
 from db_models.refresh_token import RefreshToken
-from db_models.registration_email_otp import RegistrationEmailOtp
 from db_models.user import User
 from services import email_service
 from services.passwords import (
@@ -27,15 +25,11 @@ from services.token_service import (
     create_access_token,
     generate_password_reset_token,
     generate_refresh_token,
-    generate_registration_otp,
     hash_refresh_token,
-    hash_registration_otp,
     hash_token,
     password_reset_expires_at,
     refresh_expires_at,
     refresh_token_expires_in,
-    registration_otp_expires_at,
-    registration_otp_resend_available_at,
     utc_now,
 )
 
@@ -56,10 +50,6 @@ class InactiveAccount(Exception):
     """Raised when a refresh token belongs to a disabled account."""
 
 
-class EmailNotVerified(Exception):
-    """Raised when an account exists but email ownership is not verified."""
-
-
 class InvalidRefreshToken(Exception):
     """Raised when a refresh token is missing, expired, or revoked."""
 
@@ -70,34 +60,6 @@ class InvalidResetToken(Exception):
 
 class RefreshTokenReuseDetected(Exception):
     """Raised when a previously rotated refresh token is reused."""
-
-
-class RegistrationOtpInvalid(Exception):
-    """Raised when a registration OTP is incorrect."""
-
-
-class RegistrationOtpExpired(Exception):
-    """Raised when a registration OTP is expired."""
-
-
-class RegistrationOtpTooManyAttempts(Exception):
-    """Raised when a registration OTP challenge has too many failed attempts."""
-
-
-class RegistrationOtpResendCooldown(Exception):
-    """Raised when a resend is requested before cooldown expires."""
-
-    def __init__(self, retry_after_seconds: int):
-        self.retry_after_seconds = max(1, int(retry_after_seconds))
-        super().__init__("Resend cooldown active.")
-
-
-class RegistrationOtpNotFound(Exception):
-    """Raised when no active registration OTP challenge exists."""
-
-
-class RegistrationAlreadyVerified(Exception):
-    """Raised when an account is already verified."""
 
 
 @dataclass(frozen=True)
@@ -113,13 +75,6 @@ class IssuedTokens:
     @property
     def refresh_expires_in(self) -> int:
         return refresh_token_expires_in()
-
-
-@dataclass(frozen=True)
-class RegistrationOtpChallenge:
-    email: str
-    expires_in_seconds: int
-    resend_available_in_seconds: int
 
 
 def _normalize_email(email: str) -> str:
@@ -186,20 +141,15 @@ def register_user(
     password: str,
     phone: Optional[str] = None,
     display_name: Optional[str] = None,
-    provider: Optional[email_service.EmailProvider] = None,
-) -> RegistrationOtpChallenge:
-    """Create a pending (unverified) user and send a registration OTP.
+) -> User:
+    """Create a user account and profile directly (no registration OTP).
 
-    No access/refresh tokens are issued here.
-
-    Recovery: if an active unverified account already exists for the email,
-    resend a verification OTP without changing credentials/profile data.
-    Verified/inactive existing accounts are rejected as already registered.
+    The account is created as active and email-verified so normal login works
+    immediately after registration. No access/refresh tokens are issued here.
     """
 
     normalized_email = _normalize_email(email)
-    resolved_provider = provider if provider is not None else email_service.get_email_provider()
-    otp_settings = get_registration_otp_settings()
+    now = utc_now()
 
     statement = _with_row_lock(
         db,
@@ -208,8 +158,7 @@ def register_user(
     existing_user = db.scalar(statement)
 
     if existing_user is not None:
-        # Do not recreate or modify existing accounts (including unverified ones).
-        # Unverified users recover via the generic resend/verify flow.
+        # Do not recreate or modify existing accounts.
         raise EmailAlreadyRegistered()
 
     user = User(
@@ -218,8 +167,8 @@ def register_user(
         password_hash=hash_password(password),
         phone=phone.strip() if phone else None,
         is_active=True,
-        email_verified=False,
-        email_verified_at=None,
+        email_verified=True,
+        email_verified_at=now,
     )
 
     profile = Profile(
@@ -233,14 +182,6 @@ def register_user(
     db.add(profile)
 
     try:
-        db.flush()
-        challenge = _create_registration_otp(
-            db,
-            user=user,
-            provider=resolved_provider,
-            otp_settings=otp_settings,
-            now=utc_now(),
-        )
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -249,7 +190,7 @@ def register_user(
         db.rollback()
         raise
 
-    return challenge
+    return user
 
 
 def authenticate_user(
@@ -268,9 +209,9 @@ def authenticate_user(
     if not verify_password(password, user.password_hash):
         raise InvalidCredentials()
 
-    # Preserve existing verified users; block unverified/inactive accounts.
-    # Use the same generic auth failure to avoid account-state/password oracle.
-    if not user.is_active or not bool(getattr(user, "email_verified", False)):
+    # Preserve active-account protection. Registration OTP verification is no
+    # longer required for login.
+    if not user.is_active:
         raise InvalidCredentials()
 
     try:
@@ -361,7 +302,7 @@ def rotate_refresh_token(
 
     user = db.get(User, stored_token.user_id)
 
-    if user is None or not user.is_active or not bool(getattr(user, "email_verified", False)):
+    if user is None or not user.is_active:
         _revoke_family(
             db,
             stored_token.family_id,
@@ -623,194 +564,3 @@ def reset_user_password(
     except Exception:
         db.rollback()
         raise
-
-
-# --- Registration email OTP ---
-
-def _revoke_active_registration_otps(
-    db: Session,
-    user_id: uuid.UUID,
-    *,
-    revoked_at: datetime,
-    reason: str = "replaced",
-) -> None:
-    # reason is not stored (schema stays minimal); timestamp is the audit signal.
-    _ = reason
-    db.execute(
-        update(RegistrationEmailOtp)
-        .where(
-            RegistrationEmailOtp.user_id == user_id,
-            RegistrationEmailOtp.consumed_at.is_(None),
-            RegistrationEmailOtp.revoked_at.is_(None),
-        )
-        .values(revoked_at=revoked_at)
-    )
-
-
-def _create_registration_otp(
-    db: Session,
-    *,
-    user: User,
-    provider: email_service.EmailProvider,
-    otp_settings,
-    now: datetime,
-) -> RegistrationOtpChallenge:
-    raw_otp = generate_registration_otp()
-    otp_row = RegistrationEmailOtp(
-        user_id=user.id,
-        code_hash=hash_registration_otp(user.email, raw_otp),
-        expires_at=registration_otp_expires_at(),
-        last_sent_at=now,
-        failed_attempts=0,
-    )
-
-    _revoke_active_registration_otps(db, user.id, revoked_at=now, reason="replaced")
-    db.add(otp_row)
-    db.flush()
-    provider.send_registration_otp_email(
-        to_email=user.email,
-        otp_code=raw_otp,
-        expires_minutes=otp_settings.expire_minutes,
-    )
-
-    return RegistrationOtpChallenge(
-        email=user.email,
-        expires_in_seconds=otp_settings.expire_minutes * 60,
-        resend_available_in_seconds=otp_settings.resend_cooldown_seconds,
-    )
-
-
-def resend_registration_otp(
-    db: Session,
-    *,
-    email: str,
-    provider: Optional[email_service.EmailProvider] = None,
-) -> RegistrationOtpChallenge | None:
-    """Resend a registration OTP without revealing account state.
-
-    Returns challenge metadata when an OTP was actually sent for an active
-    unverified account; returns None for unknown/verified/inactive/cooldown
-    cases so callers can respond generically.
-    """
-
-    normalized_email = _normalize_email(email)
-    resolved_provider = provider if provider is not None else email_service.get_email_provider()
-    otp_settings = get_registration_otp_settings()
-    now = utc_now()
-
-    user_stmt = _with_row_lock(db, select(User).where(User.email == normalized_email))
-    user = db.scalar(user_stmt)
-    if user is None or not user.is_active or bool(getattr(user, "email_verified", False)):
-        return None
-
-    # Find latest active challenge for cooldown enforcement.
-    active_stmt = _with_row_lock(
-        db,
-        select(RegistrationEmailOtp)
-        .where(
-            RegistrationEmailOtp.user_id == user.id,
-            RegistrationEmailOtp.consumed_at.is_(None),
-            RegistrationEmailOtp.revoked_at.is_(None),
-        )
-        .order_by(RegistrationEmailOtp.created_at.desc()),
-    )
-    active = db.scalar(active_stmt)
-    if active is not None:
-        cooldown_until = _as_utc(active.last_sent_at) + timedelta(
-            seconds=otp_settings.resend_cooldown_seconds
-        )
-        if cooldown_until > now:
-            # Enforce cooldown internally but do not reveal account state or send.
-            return None
-        if _as_utc(active.expires_at) <= now:
-            active.revoked_at = now
-
-    try:
-        challenge = _create_registration_otp(
-            db,
-            user=user,
-            provider=resolved_provider,
-            otp_settings=otp_settings,
-            now=now,
-        )
-        db.commit()
-        return challenge
-    except Exception:
-        db.rollback()
-        raise
-
-
-def verify_registration_otp(
-    db: Session,
-    *,
-    email: str,
-    otp: str,
-) -> tuple[User, IssuedTokens]:
-    """Verify registration OTP and issue tokens on success."""
-
-    normalized_email = _normalize_email(email)
-    otp_settings = get_registration_otp_settings()
-    now = utc_now()
-
-    user_stmt = _with_row_lock(db, select(User).where(User.email == normalized_email))
-    user = db.scalar(user_stmt)
-    if user is None or not user.is_active:
-        raise RegistrationOtpInvalid()
-    if bool(getattr(user, "email_verified", False)):
-        raise RegistrationAlreadyVerified()
-
-    stmt = _with_row_lock(
-        db,
-        select(RegistrationEmailOtp)
-        .where(
-            RegistrationEmailOtp.user_id == user.id,
-            RegistrationEmailOtp.consumed_at.is_(None),
-            RegistrationEmailOtp.revoked_at.is_(None),
-        )
-        .order_by(RegistrationEmailOtp.created_at.desc()),
-    )
-    challenge = db.scalar(stmt)
-    if challenge is None:
-        raise RegistrationOtpNotFound()
-
-    if _as_utc(challenge.expires_at) <= now:
-        challenge.revoked_at = now
-        db.commit()
-        raise RegistrationOtpExpired()
-
-    if challenge.failed_attempts >= otp_settings.max_attempts:
-        challenge.revoked_at = now
-        db.commit()
-        raise RegistrationOtpTooManyAttempts()
-
-    expected = challenge.code_hash
-    actual = hash_registration_otp(normalized_email, otp)
-    if not hmac.compare_digest(expected, actual):
-        challenge.failed_attempts = int(challenge.failed_attempts) + 1
-        if challenge.failed_attempts >= otp_settings.max_attempts:
-            challenge.revoked_at = now
-        try:
-            db.add(challenge)
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-        if challenge.revoked_at is not None:
-            raise RegistrationOtpTooManyAttempts()
-        raise RegistrationOtpInvalid()
-
-    # Correct OTP: consume challenge, mark verified, revoke other active OTPs, issue tokens.
-    try:
-        challenge.consumed_at = now
-        challenge.revoked_at = now
-        user.email_verified = True
-        user.email_verified_at = now
-        user.updated_at = now
-        _revoke_active_registration_otps(db, user.id, revoked_at=now, reason="verified")
-        tokens = _issue_tokens(db, user)
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-
-    return user, tokens

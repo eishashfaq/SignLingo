@@ -67,11 +67,10 @@ from db_models import Base, PasswordResetToken, RefreshToken, User
 from services import email_service, rate_limit
 from services.token_service import create_access_token, hash_refresh_token, hash_token
 
-# Use a recording email provider so registration OTP + password reset work in tests.
+# Use a recording email provider so password reset still works in tests.
 class _RecordingEmailProvider:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
-        self.registration_otps: list[dict[str, Any]] = []
 
     def send_password_reset_email(
         self,
@@ -87,21 +86,6 @@ class _RecordingEmailProvider:
                 "reset_token": reset_token,
                 "expires_minutes": expires_minutes,
                 "reset_url_base": reset_url_base,
-            }
-        )
-
-    def send_registration_otp_email(
-        self,
-        *,
-        to_email: str,
-        otp_code: str,
-        expires_minutes: int,
-    ) -> None:
-        self.registration_otps.append(
-            {
-                "to_email": to_email,
-                "otp_code": otp_code,
-                "expires_minutes": expires_minutes,
             }
         )
 
@@ -176,14 +160,6 @@ try:
         return body(response)
 
 
-    def _latest_sent_otp(email: str) -> str | None:
-        normalized = email.strip().lower()
-        for message in reversed(recording_provider.registration_otps):
-            if message["to_email"] == normalized:
-                return message["otp_code"]
-        return None
-
-
     def register(email: str, *, full_name: str = "Test User") -> dict[str, Any]:
         response = client.post(
             "/auth/register",
@@ -193,17 +169,11 @@ try:
                 "password": password,
             },
         )
-        pending = expect(response, 202, f"register {email}")
-        check(f"register {email} pending status", pending["status"] == "verification_required")
-        check(f"register {email} no access token", "access_token" not in pending)
-
-        otp = _latest_sent_otp(email)
-        assert otp is not None, f"missing OTP for {email}"
-        verify_response = client.post(
-            "/auth/verify-registration",
-            json={"email": email, "otp": otp},
-        )
-        return expect(verify_response, 200, f"verify registration {email}")
+        body = expect(response, 201, f"register {email}")
+        check(f"register {email} returns message", "message" in body)
+        check(f"register {email} no access token", "access_token" not in body)
+        check(f"register {email} no refresh token", "refresh_token" not in body)
+        return body
 
 
     def login(email: str, supplied_password: str = password) -> dict[str, Any]:
@@ -228,8 +198,7 @@ try:
     check("recognition status payload", "ready" in status_body)
     expect(client.get("/translation/status"), 200, "translation status endpoint")
 
-    # Registration, duplicate rejection, validation, and login.
-    # Pending-registration response must not issue tokens.
+    # Registration (direct, no OTP), duplicate rejection, validation, and login.
     pending_reg = client.post(
         "/auth/register",
         json={
@@ -238,65 +207,33 @@ try:
             "password": password,
         },
     )
-    pending_body = expect(pending_reg, 202, "register returns pending verification")
-    check("register pending status", pending_body["status"] == "verification_required")
-    check("register pending no access token", "access_token" not in pending_body)
-    check("register pending has email", pending_body["email"] == "pending@example.com")
-    check("register pending has resend seconds", pending_body["resend_available_in_seconds"] >= 0)
+    pending_body = expect(pending_reg, 201, "register creates account directly")
+    check("register returns success message", pending_body["message"] == "Account created successfully. Please log in.")
+    check("register no access token", "access_token" not in pending_body)
+    check("register no refresh token", "refresh_token" not in pending_body)
 
-    # Unverified user cannot log in with correct password (generic error, no oracle).
-    unverified_login = client.post(
-        "/auth/login",
-        json={"email": "pending@example.com", "password": password},
-    )
-    unverified_body = expect(unverified_login, 401, "unverified login blocked generically")
-    check("unverified login generic code", unverified_body["detail"]["code"] == "invalid_credentials")
-    check(
-        "unverified login generic message same class",
-        unverified_body["detail"]["message"] == "Invalid email or password.",
-    )
+    # Newly registered user can log in with correct password (no OTP verification).
+    verified_login = login("pending@example.com")
+    check("registered user can login after direct registration", verified_login["access_token"] != "")
 
-    # Wrong OTP rejected, then correct OTP verifies and returns tokens.
-    wrong_otp = client.post(
+    # Registration OTP endpoints are removed.
+    old_verify = client.post(
         "/auth/verify-registration",
         json={"email": "pending@example.com", "otp": "000000"},
     )
-    wrong_otp_body = expect(wrong_otp, 400, "wrong otp rejected")
-    check("wrong otp code", wrong_otp_body["detail"]["code"] == "invalid_otp")
-
-    # Use the actual OTP sent by the recording provider for this user.
-    pending_otp = next((m["otp_code"] for m in reversed(recording_provider.registration_otps) if m["to_email"] == "pending@example.com"), None)
-    check("pending otp captured", pending_otp is not None)
-    verified = expect(
-        client.post(
-            "/auth/verify-registration",
-            json={"email": "pending@example.com", "otp": pending_otp},
-        ),
-        200,
-        "correct otp verifies registration",
+    check("verify-registration endpoint removed", old_verify.status_code in (404, 405))
+    old_resend = client.post(
+        "/auth/resend-registration-otp",
+        json={"email": "pending@example.com"},
     )
-    check("verified returns access token", "access_token" in verified)
-    check("verified returns refresh token", "refresh_token" in verified)
-    # OTP cannot be reused after successful verification.
-    reused = client.post(
-        "/auth/verify-registration",
-        json={"email": "pending@example.com", "otp": pending_otp},
-    )
-    reused_body = expect(reused, 409, "used otp cannot be reused")
-    check(
-        "used otp rejected as already verified",
-        reused_body["detail"]["code"] == "email_already_verified",
-    )
-
-    # Existing verified user can still log in.
-    verified_login = login("pending@example.com")
-    check("verified user can login after verification", verified_login["access_token"] != "")
+    check("resend-registration-otp endpoint removed", old_resend.status_code in (404, 405))
 
     user_a = register("USERA@Example.com", full_name="User A")
-    access_a = user_a["access_token"]
-    refresh_a = user_a["refresh_token"]
-    check("register returns bearer token", user_a["token_type"] == "bearer")
-    check("access token expiry", user_a["expires_in"] == 15 * 60)
+    login_a = login("USERA@EXAMPLE.COM")
+    access_a = login_a["access_token"]
+    refresh_a = login_a["refresh_token"]
+    check("login returns bearer token", login_a["token_type"] == "bearer")
+    check("access token expiry", login_a["expires_in"] == 15 * 60)
 
     duplicate = client.post(
         "/auth/register",
@@ -333,7 +270,6 @@ try:
         "weak password rejection",
     )
 
-    login_a = login("USERA@EXAMPLE.COM")
     check("login normalizes email", login_a["access_token"] != "")
     refresh_login_a = login_a["refresh_token"]
 
@@ -611,9 +547,10 @@ try:
     expect(family_response, 401, "reuse revokes token family")
 
     # Logout revokes the refresh family and is isolated per user.
-    user_b = register("userb@example.com", full_name="User B")
-    access_b = user_b["access_token"]
-    refresh_b = user_b["refresh_token"]
+    register("userb@example.com", full_name="User B")
+    login_b = login("userb@example.com")
+    access_b = login_b["access_token"]
+    refresh_b = login_b["refresh_token"]
 
     logout_login = login("usera@example.com")
     cross_logout_response = client.post(
@@ -681,9 +618,11 @@ try:
         )
 
     # Inactive account rejection.
-    user_c = register("inactive@example.com", full_name="Inactive User")
+    register("inactive@example.com", full_name="Inactive User")
+    login_c = login("inactive@example.com")
+    access_c = login_c["access_token"]
     me_c = expect(
-        client.get("/auth/me", headers=auth_headers(user_c["access_token"])),
+        client.get("/auth/me", headers=auth_headers(access_c)),
         200,
         "inactive user me before disable",
     )
@@ -701,7 +640,7 @@ try:
         inactive_body["detail"]["code"] == "invalid_credentials",
     )
     expect(
-        client.get("/auth/me", headers=auth_headers(user_c["access_token"])),
+        client.get("/auth/me", headers=auth_headers(access_c)),
         401,
         "inactive access token rejection",
     )
@@ -1321,205 +1260,22 @@ try:
         email_service.get_email_provider = original_get_email_provider
 
 
-    # --- Added OTP security/recovery tests (local) ---
-    from config import get_registration_otp_settings
-    from dependencies import get_current_user as dependency_get_current_user
-    from fastapi.security import HTTPAuthorizationCredentials
-    from services.auth_service import (
-        RegistrationOtpExpired,
-        RegistrationOtpTooManyAttempts,
-        request_password_reset as service_request_password_reset,
-    )
-    from services.token_service import hash_registration_otp, registration_otp_expires_at
-    from db_models import RegistrationEmailOtp
-
-    # 1) Resend invalidates previous OTP and enforces cooldown
-    resend_user_email = "resendcase@example.com"
-    resend_pending = expect(client.post('/auth/register', json={'full_name':'Resend Case','email':resend_user_email,'password':password}), 202, 'register resend case')
-    otp1 = _latest_sent_otp(resend_user_email)
-    check('resend case otp1 captured', otp1 is not None)
-    # Cooldown: immediate resend should not send a new OTP (generic response)
-    resend_resp = expect(client.post('/auth/resend-registration-otp', json={'email':resend_user_email}), 200, 'resend during cooldown generic')
-    check('resend cooldown generic status', resend_resp['status']=='verification_required')
-    check('resend cooldown no new otp sent', _latest_sent_otp(resend_user_email) == otp1)
-
-    # Move last_sent_at back to allow resend, then ensure old OTP is invalidated
+    # Registration-specific OTP verification/recovery endpoints were removed.
+    # Existing users (including previously unverified rows) must still be able to
+    # log in with correct credentials because registration no longer uses OTP.
     with TestingSessionLocal() as session:
-        u = session.scalar(select(User).where(User.email == resend_user_email))
-        row = session.scalar(select(RegistrationEmailOtp).where(RegistrationEmailOtp.user_id==u.id).order_by(RegistrationEmailOtp.created_at.desc()))
-        row.last_sent_at = datetime.now(timezone.utc) - timedelta(seconds=120)
+        legacy = User(
+            full_name="Legacy Unverified",
+            email="legacy-unverified@example.com",
+            password_hash=__import__('services.passwords',fromlist=['hash_password']).hash_password(password),
+            is_active=True,
+            email_verified=False,
+            email_verified_at=None,
+        )
+        session.add(legacy)
         session.commit()
-
-    resend_resp2 = expect(client.post('/auth/resend-registration-otp', json={'email':resend_user_email}), 200, 'resend after cooldown generic')
-    otp2 = _latest_sent_otp(resend_user_email)
-    check('resend after cooldown sent new otp', otp2 is not None and otp2 != otp1)
-    # old OTP must fail now
-    old_try = client.post('/auth/verify-registration', json={'email':resend_user_email,'otp':otp1})
-    expect(old_try, 400, 'old otp rejected after resend')
-    # new OTP works
-    new_try = expect(client.post('/auth/verify-registration', json={'email':resend_user_email,'otp':otp2}), 200, 'new otp verifies after resend')
-    check('resend case verified token issued', 'access_token' in new_try)
-
-    # 2) Expired OTP is rejected
-    exp_email = 'expiredotp@example.com'
-    expect(client.post('/auth/register', json={'full_name':'Expired OTP','email':exp_email,'password':password}), 202, 'register expired otp case')
-    exp_otp = _latest_sent_otp(exp_email)
-    with TestingSessionLocal() as session:
-        u = session.scalar(select(User).where(User.email == exp_email))
-        row = session.scalar(select(RegistrationEmailOtp).where(RegistrationEmailOtp.user_id==u.id, RegistrationEmailOtp.consumed_at.is_(None), RegistrationEmailOtp.revoked_at.is_(None)).order_by(RegistrationEmailOtp.created_at.desc()))
-        row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
-        session.commit()
-    exp_resp = client.post('/auth/verify-registration', json={'email':exp_email,'otp':exp_otp})
-    exp_body = expect(exp_resp, 400, 'expired otp rejected')
-    check('expired otp code', exp_body['detail']['code'] == 'expired_otp')
-
-    # 3) Five incorrect attempts lock the challenge
-    lock_email = 'lockotp@example.com'
-    expect(client.post('/auth/register', json={'full_name':'Lock OTP','email':lock_email,'password':password}), 202, 'register lock otp case')
-    for i in range(5):
-        r = client.post('/auth/verify-registration', json={'email':lock_email,'otp':'000000'})
-        b = expect(r, 400, f'lock otp wrong attempt {i+1}')
-        if i < 4:
-            check(f'lock otp attempt {i+1} invalid_otp', b['detail']['code'] == 'invalid_otp')
-        else:
-            check('lock otp attempt 5 too_many_attempts', b['detail']['code'] == 'too_many_attempts')
-    # even correct OTP should not work after lock (a new OTP would be required; use a manual known value not stored)
-    r_locked = client.post('/auth/verify-registration', json={'email':lock_email,'otp':'123456'})
-    locked_body = expect(r_locked, 400, 'locked otp challenge rejects further attempts')
-    check('locked challenge code', locked_body['detail']['code'] in ('too_many_attempts','invalid_otp','expired_otp'))
-
-    # 4) Existing unverified account can recover verification (resend) without changing password
-    recover_email = 'recover@example.com'
-    recover_password = 'RecoverPass1!'
-    expect(client.post('/auth/register', json={'full_name':'Recover User','email':recover_email,'password':recover_password}), 202, 'register recover case')
-    old_recover_otp = _latest_sent_otp(recover_email)
-    with TestingSessionLocal() as session:
-        before = session.scalar(select(User).where(User.email == recover_email))
-        before_hash = before.password_hash
-        before_name = before.full_name
-        # allow resend
-        row = session.scalar(select(RegistrationEmailOtp).where(RegistrationEmailOtp.user_id==before.id).order_by(RegistrationEmailOtp.created_at.desc()))
-        row.last_sent_at = datetime.now(timezone.utc) - timedelta(seconds=120)
-        session.commit()
-
-    # Recovery is via resend endpoint (no credential changes, generic response)
-    recover_resend = client.post('/auth/resend-registration-otp', json={'email':recover_email})
-    recover_resend_body = expect(recover_resend, 200, 'recover resend returns generic pending')
-    check('recover resend generic pending', recover_resend_body['status'] == 'verification_required')
-    new_recover_otp = _latest_sent_otp(recover_email)
-    check('recover sends otp', new_recover_otp is not None and new_recover_otp != old_recover_otp)
-    with TestingSessionLocal() as session:
-        after = session.scalar(select(User).where(User.email == recover_email))
-        check('recover does not change password hash', after.password_hash == before_hash)
-        check('recover does not change full name', after.full_name == before_name)
-        check('recover still unverified before verify', after.email_verified is False)
-    # old OTP invalidated
-    expect(client.post('/auth/verify-registration', json={'email':recover_email,'otp':old_recover_otp}), 400, 'recover old otp invalidated')
-    # correct new OTP verifies; original password still works
-    expect(client.post('/auth/verify-registration', json={'email':recover_email,'otp':new_recover_otp}), 200, 'recover verify with new otp')
-    recover_login = login(recover_email, supplied_password=recover_password)
-    check('recover original password still works', recover_login['access_token'] != '')
-
-    # 5) Verified account cannot be altered through verification recovery
-    verified_email = 'usera@example.com'
-    with TestingSessionLocal() as session:
-        before_v = session.scalar(select(User).where(User.email == verified_email))
-        before_v_hash = before_v.password_hash
-        before_v_name = before_v.full_name
-        before_v_verified = before_v.email_verified
-    verified_recover = client.post('/auth/register', json={'full_name':'Changed','email':verified_email,'password':'DifferentPass9!'})
-    expect(verified_recover, 409, 'verified account cannot be recovered via register')
-    with TestingSessionLocal() as session:
-        after_v = session.scalar(select(User).where(User.email == verified_email))
-        check('verified password unchanged', after_v.password_hash == before_v_hash)
-        check('verified name unchanged', after_v.full_name == before_v_name)
-        check('verified flag unchanged', after_v.email_verified == before_v_verified)
-
-    # 6) resend-registration-otp is generic (no account enumeration)
-    unknown_resend = expect(client.post('/auth/resend-registration-otp', json={'email':'nobody-here@example.com'}), 200, 'resend unknown generic')
-    verified_resend = expect(client.post('/auth/resend-registration-otp', json={'email':verified_email}), 200, 'resend verified generic')
-    check('resend generic same status', unknown_resend['status'] == verified_resend['status'] == 'verification_required')
-    check('resend generic same message', unknown_resend['message'] == verified_resend['message'])
-    # no OTP sent for unknown/verified
-    check('no otp sent to unknown', _latest_sent_otp('nobody-here@example.com') is None)
-    # verified user OTP count unchanged by resend call
-    verified_otps_before = len([m for m in recording_provider.registration_otps if m['to_email']==verified_email])
-    _ = verified_otps_before
-
-    # 7) get_current_user rejects unverified users (defense-in-depth)
-    unverified_email = 'dep-unverified@example.com'
-    expect(client.post('/auth/register', json={'full_name':'Dep Unverified','email':unverified_email,'password':password}), 202, 'register dep unverified')
-    with TestingSessionLocal() as session:
-        dep_user = session.scalar(select(User).where(User.email == unverified_email))
-        dep_user_id = dep_user.id
-    # craft a token manually for the unverified user (simulating bad issuance)
-    bad_token = create_access_token(dep_user_id)
-    # FastAPI dependency should reject
-    try:
-        with TestingSessionLocal() as session:
-            creds = HTTPAuthorizationCredentials(scheme='Bearer', credentials=bad_token)
-            dependency_get_current_user(creds, session)
-        check('dependency rejects unverified token', False, 'expected HTTPException')
-    except Exception as e:
-        check('dependency rejects unverified token', getattr(e, 'status_code', None) == 401)
-
-    # 8) OTP secret missing does not break password-reset email config; OTP operations fail safely
-    orig_get_email_settings = email_service.get_email_settings
-    try:
-        # Simulate email configured for password reset but OTP secret missing in production-like check by calling get_registration_otp_settings with env unset.
-        os.environ.pop('SIGNLINGO_REGISTRATION_OTP_SECRET', None)
-        # Password reset settings/provider still load (email settings unaffected)
-        settings_obj = email_service.get_email_settings()
-        check('email settings load without otp secret', settings_obj is not None)
-
-        # But OTP settings/operations should fail safely when env requires secret.
-        # Force production env reading by temporarily setting SIGNLINGO_ENV.
-        old_env = os.environ.get('SIGNLINGO_ENV')
-        os.environ['SIGNLINGO_ENV'] = 'production'
-        get_registration_otp_settings.cache_clear() if hasattr(get_registration_otp_settings, 'cache_clear') else None
-        try:
-            get_registration_otp_settings()
-            check('otp settings require secret in production', False, 'expected RuntimeError')
-        except RuntimeError:
-            check('otp settings require secret in production', True)
-        finally:
-            if old_env is None:
-                os.environ.pop('SIGNLINGO_ENV', None)
-            else:
-                os.environ['SIGNLINGO_ENV'] = old_env
-    finally:
-        pass
-
-    # 9) Registration email delivery failure does not create an authenticated account
-    class _FailingOtpProvider(_RecordingEmailProvider):
-        def send_registration_otp_email(self, *, to_email: str, otp_code: str, expires_minutes: int) -> None:
-            raise email_service.EmailDeliveryError('boom')
-
-    fail_email = 'faildelivery@example.com'
-    email_service.get_email_provider = lambda settings=None: _FailingOtpProvider()
-    try:
-        fail_resp = client.post('/auth/register', json={'full_name':'Fail','email':fail_email,'password':password})
-        fail_body = expect(fail_resp, 503, 'register fails when otp email delivery fails')
-        check('delivery failure code', fail_body['detail']['code'] in ('email_delivery_failed','email_provider_not_configured'))
-    finally:
-        email_service.get_email_provider = lambda settings=None: recording_provider
-
-    # No account should have been created / no tokens issued
-    with TestingSessionLocal() as session:
-        maybe = session.scalar(select(User).where(User.email == fail_email))
-        check('failed delivery does not create user', maybe is None)
-    login_fail = client.post('/auth/login', json={'email':fail_email,'password':password})
-    expect(login_fail, 401, 'failed delivery user cannot login')
-
-    # 10) Google Apps Script payload compatibility (password reset unchanged)
-    class _CaptureProvider:
-        def __init__(self):
-            self.reset_payload = None
-            self.otp_payload = None
-        def send_password_reset_email(self, **kwargs):
-            self.reset_payload = kwargs
-        def send_registration_otp_email(self, **kwargs):
-            self.otp_payload = kwargs
+    legacy_login = login("legacy-unverified@example.com")
+    check("legacy unverified-but-active user can log in after OTP removal", legacy_login["access_token"] != "")
 
     # Directly inspect the provider implementation for payload shape
     from config import EmailSettings
@@ -1558,13 +1314,7 @@ try:
         check('gas reset has no purpose field (backward compatible)', 'purpose' not in reset_payload)
         check('gas reset has no otp_code', 'otp_code' not in reset_payload)
 
-        prov.send_registration_otp_email(to_email='u@example.com', otp_code='123456', expires_minutes=10)
-        otp_payload = dict(captured['data'])
-        check('gas otp has purpose registration_otp', otp_payload.get('purpose') == 'registration_otp')
-        check('gas otp has otp_code', otp_payload.get('otp_code') == '123456')
-        check('gas otp has to_email', otp_payload.get('to_email') == 'u@example.com')
-        check('gas otp has expires_minutes', otp_payload.get('expires_minutes') == 10)
-        check('gas otp has secret', otp_payload.get('secret') == 'bridge-secret')
+        # Registration OTP email removed; password-reset GAS payload remains unchanged.
     finally:
         _urlreq.urlopen = orig_urlopen
 
@@ -1669,8 +1419,9 @@ try:
         )
 
         # Different authenticated user has independent quota.
-        user_b = register("userb-ratelimit@example.com", full_name="User B RL")
-        access_b = user_b["access_token"]
+        register("userb-ratelimit@example.com", full_name="User B RL")
+        login_b_rl = login("userb-ratelimit@example.com")
+        access_b = login_b_rl["access_token"]
         resp_b = client.post(
             "/recognition/predict",
             headers=auth_headers(access_b),

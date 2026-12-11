@@ -66,33 +66,8 @@ class RegisterRequest(BaseModel):
         return validate_password_strength(value)
 
 
-class RegisterPendingResponse(BaseModel):
-    status: str = "verification_required"
+class RegisterResponse(BaseModel):
     message: str
-    email: EmailStr
-    expires_in_seconds: int
-    resend_available_in_seconds: int
-
-
-class VerifyRegistrationRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    email: EmailStr
-    otp: str = Field(min_length=6, max_length=6)
-
-    @field_validator("otp")
-    @classmethod
-    def validate_otp(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped.isdigit() or len(stripped) != 6:
-            raise ValueError("OTP must be a 6-digit code.")
-        return stripped
-
-
-class ResendRegistrationOtpRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    email: EmailStr
 
 
 class MessageResponse(BaseModel):
@@ -177,4 +152,4 @@ class TokenResponse(BaseModel):
     refresh_token: str
     token_type: str = "bearer"
     expires_in: int
-    refresh_expires_in: int
+    refresh_expires_in: int

@@ -16,12 +16,10 @@ from schemas.auth import (
     LoginRequest,
     LogoutRequest,
     RefreshRequest,
-    RegisterPendingResponse,
     RegisterRequest,
-    ResendRegistrationOtpRequest,
+    RegisterResponse,
     ResetPasswordRequest,
     TokenResponse,
-    VerifyRegistrationRequest,
     VerifyResetTokenRequest,
     VerifyResetTokenResponse,
 )
@@ -34,22 +32,15 @@ from services.auth_service import (
     InvalidRefreshToken,
     InvalidResetToken,
     RefreshTokenReuseDetected,
-    RegistrationAlreadyVerified,
-    RegistrationOtpExpired,
-    RegistrationOtpInvalid,
-    RegistrationOtpNotFound,
-    RegistrationOtpTooManyAttempts,
     authenticate_user,
     change_user_password,
     logout_all_refresh_tokens,
     logout_refresh_token,
     register_user,
     request_password_reset,
-    resend_registration_otp,
     reset_user_password,
     rotate_refresh_token,
     verify_password_reset_token,
-    verify_registration_otp,
 )
 from services.email_service import (
     EmailDeliveryError,
@@ -81,8 +72,8 @@ def _invalid_credentials_error():
 
 @router.post(
     "/register",
-    response_model=RegisterPendingResponse,
-    status_code=status.HTTP_202_ACCEPTED,
+    response_model=RegisterResponse,
+    status_code=status.HTTP_201_CREATED,
 )
 def register(
     payload: RegisterRequest,
@@ -92,7 +83,7 @@ def register(
     enforce_auth_rate_limit(request, "auth:register")
 
     try:
-        challenge = register_user(
+        register_user(
             db,
             full_name=payload.full_name,
             email=payload.email,
@@ -106,95 +97,9 @@ def register(
             "email_already_registered",
             "An account with this email address already exists.",
         ) from exc
-    except EmailDeliveryNotConfigured as exc:
-        raise api_error(
-            503,
-            "email_provider_not_configured",
-            "Email delivery is not configured. Please contact support.",
-        ) from exc
-    except EmailDeliveryError as exc:
-        raise api_error(
-            503,
-            "email_delivery_failed",
-            "Unable to send the verification email right now. Please try again later.",
-        ) from exc
 
-    return RegisterPendingResponse(
-        status="verification_required",
-        message="A verification code was sent to your email address.",
-        email=challenge.email,
-        expires_in_seconds=challenge.expires_in_seconds,
-        resend_available_in_seconds=challenge.resend_available_in_seconds,
-    )
-
-
-@router.post("/verify-registration", response_model=TokenResponse)
-def verify_registration(
-    payload: VerifyRegistrationRequest,
-    request: Request,
-    db: Annotated[Session, Depends(get_db)],
-):
-    enforce_auth_rate_limit(request, "auth:verify_registration")
-
-    try:
-        _user, tokens = verify_registration_otp(
-            db,
-            email=payload.email,
-            otp=payload.otp,
-        )
-    except RegistrationOtpExpired as exc:
-        raise api_error(
-            400,
-            "expired_otp",
-            "This verification code has expired. Please request a new code.",
-        ) from exc
-    except RegistrationOtpTooManyAttempts as exc:
-        raise api_error(
-            400,
-            "too_many_attempts",
-            "Too many incorrect verification attempts. Please request a new code.",
-        ) from exc
-    except (RegistrationOtpInvalid, RegistrationOtpNotFound) as exc:
-        raise api_error(
-            400,
-            "invalid_otp",
-            "The verification code is invalid. Please check the code and try again.",
-        ) from exc
-    except RegistrationAlreadyVerified as exc:
-        raise api_error(
-            409,
-            "email_already_verified",
-            "This email address is already verified. Please log in.",
-        ) from exc
-
-    return _token_response(tokens)
-
-
-@router.post("/resend-registration-otp", response_model=RegisterPendingResponse)
-def resend_registration(
-    payload: ResendRegistrationOtpRequest,
-    request: Request,
-    db: Annotated[Session, Depends(get_db)],
-):
-    enforce_auth_rate_limit(request, "auth:resend_registration_otp")
-
-    try:
-        challenge = resend_registration_otp(db, email=payload.email)
-    except EmailDeliveryNotConfigured:
-        # Do not reveal account state; log/handle internally by generic response.
-        challenge = None
-    except EmailDeliveryError:
-        challenge = None
-
-    # Generic response for unknown/verified/unverified/cooldown/delivery outcomes.
-    # Use fixed values to avoid account-state leakage via timing/metadata differences.
-    _ = challenge
-    return RegisterPendingResponse(
-        status="verification_required",
-        message="If an account requires verification, a verification code was sent.",
-        email=payload.email.strip().lower(),
-        expires_in_seconds=600,
-        resend_available_in_seconds=60,
+    return RegisterResponse(
+        message="Account created successfully. Please log in."
     )
 
 
