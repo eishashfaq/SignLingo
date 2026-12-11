@@ -34,7 +34,12 @@ def get_current_user(
 
     user = db.get(User, user_id)
 
-    if user is None or not user.is_active:
+    # Defense-in-depth: reject missing/inactive/unverified accounts.
+    if (
+        user is None
+        or not bool(getattr(user, "is_active", False))
+        or not bool(getattr(user, "email_verified", False))
+    ):
         raise authentication_error(
             "Invalid or expired access token.",
             "invalid_access_token",

@@ -8,7 +8,7 @@ from typing import Optional
 
 import jwt
 
-from config import get_auth_settings, get_email_settings
+from config import get_auth_settings, get_email_settings, get_registration_otp_settings
 
 
 class AccessTokenError(Exception):
@@ -106,3 +106,32 @@ def generate_password_reset_token() -> str:
 def password_reset_expires_at() -> datetime:
     minutes = get_email_settings().password_reset_expire_minutes
     return utc_now() + timedelta(minutes=minutes)
+
+
+def generate_registration_otp() -> str:
+    # Six-digit numeric OTP generated with cryptographic randomness.
+    return f"{secrets.randbelow(900000) + 100000:06d}"
+
+
+def hash_registration_otp(email: str, otp: str) -> str:
+    # Keyed hash (HMAC-SHA256) so a leaked DB cannot be brute-forced offline
+    # without the server-side secret (unlike plain SHA-256 of a 6-digit code).
+    import hmac
+
+    settings = get_registration_otp_settings()
+    message = f"{email.strip().lower()}:{otp}".encode("utf-8")
+    return hmac.new(
+        settings.secret.encode("utf-8"),
+        message,
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def registration_otp_expires_at() -> datetime:
+    minutes = get_registration_otp_settings().expire_minutes
+    return utc_now() + timedelta(minutes=minutes)
+
+
+def registration_otp_resend_available_at() -> datetime:
+    seconds = get_registration_otp_settings().resend_cooldown_seconds
+    return utc_now() + timedelta(seconds=seconds)

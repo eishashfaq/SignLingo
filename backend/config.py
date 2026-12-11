@@ -37,6 +37,14 @@ DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES = 15
 DEFAULT_REFRESH_TOKEN_EXPIRE_DAYS = 7
 DEVELOPMENT_JWT_SECRET = "signlingo-development-only-insecure-secret-change-me"
 
+REGISTRATION_OTP_SECRET_VARIABLE = "SIGNLINGO_REGISTRATION_OTP_SECRET"
+REGISTRATION_OTP_EXPIRE_MINUTES_VARIABLE = "SIGNLINGO_REGISTRATION_OTP_EXPIRE_MINUTES"
+REGISTRATION_OTP_RESEND_COOLDOWN_SECONDS_VARIABLE = "SIGNLINGO_REGISTRATION_OTP_RESEND_COOLDOWN_SECONDS"
+REGISTRATION_OTP_MAX_ATTEMPTS_VARIABLE = "SIGNLINGO_REGISTRATION_OTP_MAX_ATTEMPTS"
+DEFAULT_REGISTRATION_OTP_EXPIRE_MINUTES = 10
+DEFAULT_REGISTRATION_OTP_RESEND_COOLDOWN_SECONDS = 60
+DEFAULT_REGISTRATION_OTP_MAX_ATTEMPTS = 5
+
 EMAIL_PROVIDER_VARIABLE = "SIGNLINGO_EMAIL_PROVIDER"
 EMAIL_FROM_VARIABLE = "SIGNLINGO_EMAIL_FROM"
 PASSWORD_RESET_EXPIRE_MINUTES_VARIABLE = "SIGNLINGO_PASSWORD_RESET_EXPIRE_MINUTES"
@@ -107,6 +115,14 @@ class EmailSettings:
     resend_api_key: Optional[str]
     apps_script_url: Optional[str]
     bridge_secret: Optional[str]
+
+
+@dataclass(frozen=True)
+class RegistrationOtpSettings:
+    secret: str
+    expire_minutes: int
+    resend_cooldown_seconds: int
+    max_attempts: int
 
 
 @dataclass(frozen=True)
@@ -402,6 +418,62 @@ def _read_bool(variable_name: str, default: bool) -> bool:
 
     raise RuntimeError(
         f"{variable_name} must be a boolean ('true' or 'false'), got '{raw_value}'."
+    )
+
+
+def _read_registration_otp_secret() -> str:
+    """Read/validate OTP secret only when OTP operations require it.
+
+    This is intentionally separate from email/password-reset settings so missing
+    OTP secret does not break existing password-reset email configuration.
+    """
+    environment = _read_environment()
+    raw_value = os.getenv(REGISTRATION_OTP_SECRET_VARIABLE)
+
+    if raw_value is None or not raw_value.strip():
+        # Production must fail safely (no hardcoded/invented secret).
+        # Development keeps a local-only fallback for convenience.
+        if environment == PRODUCTION_ENVIRONMENT:
+            raise RuntimeError(
+                f"{REGISTRATION_OTP_SECRET_VARIABLE} is required when "
+                f"{ENVIRONMENT_VARIABLE}='{PRODUCTION_ENVIRONMENT}'. "
+                f"Set a secret of at least {MIN_JWT_SECRET_LENGTH} characters."
+            )
+        return DEVELOPMENT_JWT_SECRET
+
+    secret = raw_value.strip()
+    if len(secret) < MIN_JWT_SECRET_LENGTH:
+        raise RuntimeError(
+            f"{REGISTRATION_OTP_SECRET_VARIABLE} must contain at least "
+            f"{MIN_JWT_SECRET_LENGTH} characters."
+        )
+    if environment == PRODUCTION_ENVIRONMENT and secret == DEVELOPMENT_JWT_SECRET:
+        raise RuntimeError(
+            f"The development fallback {REGISTRATION_OTP_SECRET_VARIABLE} is not "
+            f"allowed in {PRODUCTION_ENVIRONMENT}."
+        )
+    return secret
+
+
+def get_registration_otp_settings() -> RegistrationOtpSettings:
+    """Return validated registration OTP settings.
+
+    Loaded only for registration OTP generation/verification flows.
+    """
+    return RegistrationOtpSettings(
+        secret=_read_registration_otp_secret(),
+        expire_minutes=_read_positive_int(
+            REGISTRATION_OTP_EXPIRE_MINUTES_VARIABLE,
+            DEFAULT_REGISTRATION_OTP_EXPIRE_MINUTES,
+        ),
+        resend_cooldown_seconds=_read_positive_int(
+            REGISTRATION_OTP_RESEND_COOLDOWN_SECONDS_VARIABLE,
+            DEFAULT_REGISTRATION_OTP_RESEND_COOLDOWN_SECONDS,
+        ),
+        max_attempts=_read_positive_int(
+            REGISTRATION_OTP_MAX_ATTEMPTS_VARIABLE,
+            DEFAULT_REGISTRATION_OTP_MAX_ATTEMPTS,
+        ),
     )
 
 
