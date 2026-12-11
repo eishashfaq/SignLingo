@@ -285,7 +285,9 @@ export async function registerUser({
     ...(displayName ? { display_name: displayName } : {}),
   };
 
-  const tokens = await publicRequest(
+  // Registration creates the account directly (no OTP). No tokens are issued;
+  // the user must log in after successful registration.
+  return publicRequest(
     '/auth/register',
     {
       method: 'POST',
@@ -293,13 +295,6 @@ export async function registerUser({
     },
     'auth'
   );
-
-  await setStoredTokens({
-    accessToken: tokens.access_token,
-    refreshToken: tokens.refresh_token,
-  });
-
-  return tokens;
 }
 
 export async function loginUser({ email, password }) {

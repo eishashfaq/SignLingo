@@ -2,6 +2,7 @@
 import React, { useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Image,
   Keyboard,
   KeyboardAvoidingView,
@@ -136,6 +137,11 @@ export default function SignUpScreen({ onLogin }) {
         email: email.trim().toLowerCase(),
         password,
       });
+      Alert.alert(
+        'Account created',
+        'Your account was created successfully. Please log in to continue.',
+        [{ text: 'OK', onPress: () => onLogin && onLogin() }]
+      );
     } catch (error) {
       setSubmitError(
         error?.message || 'Unable to create your account right now.'

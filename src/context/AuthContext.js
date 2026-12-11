@@ -97,24 +97,15 @@ export function AuthProvider({ children }) {
 
   const signUp = useCallback(
     async ({ fullName, email, password, phone = null, displayName = null }) => {
-      await registerUser({
+      // Registration creates the account only. Do not store tokens or fetch a
+      // profile here; the user must log in after successful registration.
+      return registerUser({
         fullName,
         email,
         password,
         phone,
         displayName,
       });
-
-      try {
-        const profile = await getMyProfile();
-        setUser(profile);
-        setSessionNotice('');
-        return profile;
-      } catch (error) {
-        await clearStoredTokens();
-        setUser(null);
-        throw error;
-      }
     },
     []
   );
