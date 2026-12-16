@@ -366,4 +366,3 @@ Planned enhancements include:
 
 **Eisha Ashfaq**
 
-Project type: Individual Mobile Application Development Project
