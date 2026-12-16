@@ -25,14 +25,18 @@ import {
 import { useAppTheme } from '../context/ThemeContext';
 
 import {
-  deleteFavorite,
-  getFavorites,
-} from '../services/api';
+  loadFavoritesOfflineFirst,
+  refreshFavoritesFromServer,
+  deleteFavoriteOfflineFirst,
+  syncPendingOperations,
+} from '../services/offlineData';
+import { useAuth } from '../context/AuthContext';
 
 import { formatTimestamp } from '../utils/formatters';
 
 export default function FavoritesScreen({ navigation }) {
   const insets = useSafeAreaInsets();
+  const { user } = useAuth();
 
   const { colors, isDark } = useAppTheme();
   const styles = createStyles(colors, isDark);
@@ -43,49 +47,72 @@ export default function FavoritesScreen({ navigation }) {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [removingIds, setRemovingIds] = useState([]);
   const [errorMessage, setErrorMessage] = useState('');
+  const favoritesRef = React.useRef([]);
+  React.useEffect(() => { favoritesRef.current = favorites; }, [favorites]);
 
   const loadFavorites = useCallback(async ({ refresh = false } = {}) => {
+    const userId = user?.id == null ? null : String(user.id);
+    if (!userId) {
+      setFavorites([]);
+      setIsLoading(false);
+      setIsRefreshing(false);
+      return;
+    }
+
+    const hasExisting = favoritesRef.current.length > 0;
     if (refresh) {
       setIsRefreshing(true);
-    } else {
+    } else if (!hasExisting) {
       setIsLoading(true);
     }
 
     setErrorMessage('');
 
     try {
-      const response = await getFavorites({
-        limit: 100,
-        offset: 0,
-      });
+      const local = await loadFavoritesOfflineFirst({ userId, limit: 100, offset: 0 });
+      const localItems = local.items || [];
+      setFavorites(localItems);
+      if (localItems.length > 0) setIsLoading(false);
 
-      setFavorites(response?.items || []);
+      try {
+        const refreshed = await refreshFavoritesFromServer({ userId, limit: 100, offset: 0 });
+        setFavorites(refreshed.items || []);
+        setErrorMessage('');
+      } catch (error) {
+        if (localItems.length === 0) {
+          setErrorMessage(error?.message || 'Unable to load your saved favorites.');
+        }
+      }
     } catch (error) {
-      setErrorMessage(
-        error?.message || 'Unable to load your saved favorites.'
-      );
+      if (favoritesRef.current.length === 0) {
+        setErrorMessage(error?.message || 'Unable to load your saved favorites.');
+      }
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
     }
-  }, []);
+  }, [user]);
 
   useFocusEffect(
     useCallback(() => {
       loadFavorites();
-    }, [loadFavorites])
+      if (user?.id != null) {
+        syncPendingOperations(String(user.id)).catch(() => {});
+      }
+    }, [loadFavorites, user])
   );
 
   const removeFavorite = async (id) => {
+    const userId = user?.id == null ? null : String(user.id);
+    if (!userId) return;
     if (removingIds.includes(id)) return;
 
     setRemovingIds((prev) => [...prev, id]);
 
     try {
-      await deleteFavorite(id);
-
+      await deleteFavoriteOfflineFirst({ userId, favoriteId: id });
       setFavorites((prev) =>
-        prev.filter((item) => item.id !== id)
+        prev.filter((item) => String(item.id) !== String(id))
       );
     } catch (error) {
       Alert.alert(
@@ -94,7 +121,7 @@ export default function FavoritesScreen({ navigation }) {
       );
     } finally {
       setRemovingIds((prev) =>
-        prev.filter((itemId) => itemId !== id)
+        prev.filter((itemId) => String(itemId) !== String(id))
       );
     }
   };
@@ -231,7 +258,7 @@ export default function FavoritesScreen({ navigation }) {
                   </Text>
 
                   <Text style={styles.favoriteCategory}>
-                    Saved · {formatTimestamp(item.created_at)}
+                    {formatTimestamp(item.created_at)}
                   </Text>
                 </View>
 
@@ -421,3 +448,4 @@ const createStyles = (colors, isDark) =>
       fontWeight: '700',
     },
   });
+

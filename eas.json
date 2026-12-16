@@ -10,10 +10,15 @@
       "android": {
         "buildType": "apk"
       },
+      "buildArtifactPaths": [
+        "android/app/build/outputs/mapping/release/mapping.txt",
+        "android/app/build/outputs/mapping/release/configuration.txt"
+      ],
       "env": {
         "EXPO_PUBLIC_API_ENV": "production",
         "EXPO_PUBLIC_AUTH_API_BASE_URL": "https://signlingo-auth-qnw8.onrender.com",
-        "EXPO_PUBLIC_MAIN_API_BASE_URL": "https://REPLACE-WITH-YOUR-MAIN-BACKEND-URL"
+        "EXPO_PUBLIC_MAIN_API_BASE_URL": "https://signlingo-core-api.onrender.com",
+        "EXPO_PUBLIC_SIGN_VIDEO_BASE_URL": "https://fwcrpqpiqlsaapxrlsfq.supabase.co/storage/v1/object/public/signlingo-sign-videos/"
       }
     },
     "production": {
@@ -23,7 +28,8 @@
       "env": {
         "EXPO_PUBLIC_API_ENV": "production",
         "EXPO_PUBLIC_AUTH_API_BASE_URL": "https://signlingo-auth-qnw8.onrender.com",
-        "EXPO_PUBLIC_MAIN_API_BASE_URL": "https://REPLACE-WITH-YOUR-MAIN-BACKEND-URL"
+        "EXPO_PUBLIC_MAIN_API_BASE_URL": "https://signlingo-core-api.onrender.com",
+        "EXPO_PUBLIC_SIGN_VIDEO_BASE_URL": "https://fwcrpqpiqlsaapxrlsfq.supabase.co/storage/v1/object/public/signlingo-sign-videos/"
       }
     }
   }

@@ -1,5 +1,5 @@
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Animated,
   Easing,
@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 
 import { Ionicons } from '@expo/vector-icons';
+import { StackActions } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import Svg, {
@@ -24,7 +25,6 @@ import {
   COLORS,
   SCREEN_HORIZONTAL_MARGIN,
   TAB_BAR_HEIGHT,
-  TAB_BAR_BOTTOM_MARGIN,
 } from '../constants/layout';
 
 const ICONS = {
@@ -44,6 +44,17 @@ export default function CustomTabBar({
 }) {
   const { width: screenWidth } = useWindowDimensions();
   const insets = useSafeAreaInsets();
+  const [stableBottomInset, setStableBottomInset] = useState(0);
+
+  // Update from layout event (not effect) to avoid render-loop lint rule.
+  const handleContainerLayout = () => {
+    if (insets.bottom > 0 && insets.bottom !== stableBottomInset) {
+      setStableBottomInset(insets.bottom);
+    }
+  };
+
+  // Ignore transient 0 inset reports during screen wake/resume to reduce flicker.
+  const bottomInset = insets.bottom > 0 ? insets.bottom : stableBottomInset;
 
   const tabCount = state.routes.length;
 
@@ -59,9 +70,7 @@ export default function CustomTabBar({
     (_, index) => tabWidth * index
   );
 
-  const animatedIndex = useRef(
-    new Animated.Value(state.index)
-  ).current;
+  const [animatedIndex] = useState(() => new Animated.Value(state.index));
 
   useEffect(() => {
     Animated.timing(animatedIndex, {
@@ -87,9 +96,32 @@ export default function CustomTabBar({
       canPreventDefault: true,
     });
 
-    if (!isFocused && !event.defaultPrevented) {
+    if (event.defaultPrevented) {
+      return;
+    }
+
+    // Always land on a tab's own root screen. This prevents stale nested screens
+    // (e.g. Favorites inside History, or Settings/EditProfile inside Profile) from
+    // appearing when switching/reselecting tabs.
+    if (route.name === 'Profile' || route.name === 'History') {
+      const rootScreen = route.name === 'Profile' ? 'ProfileMain' : 'HistoryMain';
+      const nestedState = route.state;
+
+      // If the nested stack is already on a non-root screen (e.g. Favorites),
+      // pop to root explicitly. Covers the already-focused-tab case where
+      // navigate() alone would not dismiss the nested screen.
+      if (nestedState?.type === 'stack' && nestedState.index > 0 && nestedState.key) {
+        navigation.dispatch({ ...StackActions.popToTop(), target: nestedState.key });
+      }
+
+      navigation.navigate(route.name, { screen: rootScreen });
+      return;
+    }
+
+    if (!isFocused) {
       navigation.navigate(route.name, route.params);
     }
+    // Re-selecting an already-focused top-level tab is a no-op (prevents remount/flicker).
   };
 
   const handleTabLongPress = (route) => {
@@ -99,16 +131,14 @@ export default function CustomTabBar({
     });
   };
 
-  const bottomSpacing =
-    insets.bottom + TAB_BAR_BOTTOM_MARGIN;
-
   return (
     <View
+      onLayout={handleContainerLayout}
       style={[
         styles.container,
         {
-          height: TAB_BAR_HEIGHT + bottomSpacing,
-          paddingBottom: bottomSpacing,
+          height: TAB_BAR_HEIGHT + bottomInset,
+          paddingBottom: bottomInset,
         },
       ]}
     >
@@ -389,3 +419,4 @@ const styles = StyleSheet.create({
     color: COLORS.ivory,
   },
 });
+

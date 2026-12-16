@@ -1,25 +1,10 @@
-
-import React, {
-  useState,
-  useCallback,
-  useRef,
-  useEffect,
-} from 'react';
-
-import {
-  createBottomTabNavigator,
-} from '@react-navigation/bottom-tabs';
-
-import {
-  createNativeStackNavigator,
-} from '@react-navigation/native-stack';
-
-import {
-  useFocusEffect,
-} from '@react-navigation/native';
+import React from 'react';
+import { View } from 'react-native';
+import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { useFocusEffect } from '@react-navigation/native';
 
 import CustomTabBar from '../components/CustomTabBar';
-
 import HomeScreen from '../screens/HomeScreen';
 import TranslateScreen from '../screens/TranslateScreen';
 import TextToSignScreen from '../screens/TextToSignScreen';
@@ -29,7 +14,6 @@ import FavoritesScreen from '../screens/FavoritesScreen';
 import ProfileScreen from '../screens/ProfileScreen';
 import EditProfileScreen from '../screens/EditProfileScreen';
 import SettingsScreen from '../screens/SettingsScreen';
-
 import { useAppTheme } from '../context/ThemeContext';
 
 const Tab = createBottomTabNavigator();
@@ -37,172 +21,103 @@ const HistoryStack = createNativeStackNavigator();
 const ProfileStack = createNativeStackNavigator();
 
 function TranslateFlow({ route, navigation }) {
-  const [currentScreen, setCurrentScreen] = useState('signToText');
-  const [selectedSign, setSelectedSign] = useState('Thank you');
+  const [currentScreen, setCurrentScreen] = React.useState('signToText');
+  const [demoText, setDemoText] = React.useState('');
+  const consumedTranslateRequestRef = React.useRef(null);
+  const { colors } = useAppTheme();
 
-  // Changing this key forces TranslateScreen to remount.
-  const [translateScreenKey, setTranslateScreenKey] = useState(0);
+  const handleBackToSignToText = () => setCurrentScreen('signToText');
+  const handleShowSignDemo = (text) => {
+    setDemoText(text);
+    setCurrentScreen('signDemo');
+  };
 
-  const routeParamsRef = useRef(route.params);
-  routeParamsRef.current = route.params;
-
-  // Reset Translate whenever its navbar tab is tapped.
-  useEffect(() => {
-    const parentNavigation = navigation.getParent();
-
-    const unsubscribe = parentNavigation?.addListener(
-      'tabPress',
-      () => {
-        setCurrentScreen('signToText');
-        setTranslateScreenKey((previous) => previous + 1);
-      }
-    );
-
+  React.useEffect(() => {
+    const unsubscribe = navigation.addListener('blur', () => {
+      setCurrentScreen('signToText');
+      setDemoText('');
+    });
     return unsubscribe;
   }, [navigation]);
 
-  // Handle requests to open Text to Sign.
   useFocusEffect(
-    useCallback(() => {
-      if (routeParamsRef.current?.openTextToSign === true) {
-        setCurrentScreen('textToSign');
-
-        navigation.setParams({
-          openTextToSign: false,
-        });
-      } else {
-        setCurrentScreen('signToText');
-      }
-    }, [navigation])
+    React.useCallback(() => {
+      const request = route?.params?.translateRequest;
+      if (!request) return;
+      const requestKey = `${request.mode || 'signToText'}:${request.timestamp || 0}`;
+      if (consumedTranslateRequestRef.current === requestKey) return;
+      consumedTranslateRequestRef.current = requestKey;
+      const mode = request.mode === 'textToSign' ? 'textToSign' : 'signToText';
+      setCurrentScreen(mode);
+      setDemoText('');
+    }, [route?.params?.translateRequest])
   );
-
-  if (currentScreen === 'demonstration') {
-    return (
-      <SignDemonstrationScreen
-        onBack={() => setCurrentScreen('textToSign')}
-        initialSign={selectedSign}
-      />
-    );
-  }
 
   if (currentScreen === 'textToSign') {
     return (
-      <TextToSignScreen
-        onBack={() => navigation.navigate('Home')}
-        onShowSigns={(phrase) => {
-          setSelectedSign(phrase);
-          setCurrentScreen('demonstration');
-        }}
-      />
+      <View style={{ flex: 1, backgroundColor: colors.ivory }}>
+        <TextToSignScreen onBack={handleBackToSignToText} onShowSigns={handleShowSignDemo} />
+      </View>
+    );
+  }
+
+  if (currentScreen === 'signDemo') {
+    return (
+      <View style={{ flex: 1, backgroundColor: colors.ivory }}>
+        <SignDemonstrationScreen onBack={() => setCurrentScreen('textToSign')} initialSign={demoText} />
+      </View>
     );
   }
 
   return (
-    <TranslateScreen
-      key={translateScreenKey}
-      onBack={() => navigation.navigate('Home')}
-    />
+    <View style={{ flex: 1, backgroundColor: colors.ivory }}>
+      <TranslateScreen onBack={() => navigation.navigate('Home')} />
+    </View>
   );
 }
 
-function HistoryFlow() {
+function HistoryStackScreen() {
   return (
-    <HistoryStack.Navigator
-      screenOptions={{
-        headerShown: false,
-        contentStyle: {
-          backgroundColor: '#F8F6EF',
-        },
-      }}
-    >
-      <HistoryStack.Screen
-        name="HistoryMain"
-        component={HistoryScreen}
-      />
-
-      <HistoryStack.Screen
-        name="Favorites"
-        component={FavoritesScreen}
-      />
+    <HistoryStack.Navigator screenOptions={{ headerShown: false }}>
+      <HistoryStack.Screen name="HistoryMain" component={HistoryScreen} />
+      <HistoryStack.Screen name="Favorites" component={FavoritesScreen} />
     </HistoryStack.Navigator>
   );
 }
 
-function ProfileFlow() {
+function ProfileStackScreen() {
+  const { colors } = useAppTheme();
+
   return (
     <ProfileStack.Navigator
       screenOptions={{
         headerShown: false,
-        contentStyle: {
-          backgroundColor: '#F8F6EF',
-        },
+        // Consistent stack background prevents white flashes during transitions.
+        contentStyle: { backgroundColor: colors.ivory },
       }}
     >
-      <ProfileStack.Screen
-        name="ProfileMain"
-        component={ProfileScreen}
-      />
-
+      <ProfileStack.Screen name="ProfileMain" component={ProfileScreen} />
       <ProfileStack.Screen
         name="EditProfile"
         component={EditProfileScreen}
+        options={{ animation: 'none' }}
       />
-
       <ProfileStack.Screen
         name="Settings"
         component={SettingsScreen}
+        options={{ animation: 'none' }}
       />
     </ProfileStack.Navigator>
   );
 }
 
 export default function MainTabs() {
-  const { colors } = useAppTheme();
-
   return (
-    <Tab.Navigator
-      initialRouteName="Home"
-      tabBar={(props) => <CustomTabBar {...props} />}
-      screenOptions={{
-        headerShown: false,
-        sceneStyle: {
-          backgroundColor: colors.ivory,
-        },
-      }}
-    >
-      <Tab.Screen
-        name="Home"
-        component={HomeScreen}
-      />
-
-      <Tab.Screen
-        name="Translate"
-        component={TranslateFlow}
-      />
-
-      <Tab.Screen
-        name="History"
-        component={HistoryFlow}
-        listeners={({ navigation }) => ({
-          tabPress: () => {
-            navigation.navigate('History', {
-              screen: 'HistoryMain',
-            });
-          },
-        })}
-      />
-
-      <Tab.Screen
-        name="Profile"
-        component={ProfileFlow}
-        listeners={({ navigation }) => ({
-          tabPress: () => {
-            navigation.navigate('Profile', {
-              screen: 'ProfileMain',
-            });
-          },
-        })}
-      />
+    <Tab.Navigator screenOptions={{ headerShown: false }} tabBar={(props) => <CustomTabBar {...props} />}>
+      <Tab.Screen name="Home" component={HomeScreen} />
+      <Tab.Screen name="Translate" component={TranslateFlow} />
+      <Tab.Screen name="History" component={HistoryStackScreen} />
+      <Tab.Screen name="Profile" component={ProfileStackScreen} />
     </Tab.Navigator>
   );
 }

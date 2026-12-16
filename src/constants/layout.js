@@ -25,7 +25,8 @@ export const DARK_COLORS = {
 export const SCREEN_HORIZONTAL_MARGIN = 20;
 
 export const TAB_BAR_HEIGHT = 72;
-export const TAB_BAR_BOTTOM_MARGIN = 12;
+// Keep a small internal constant for any legacy import; visual gap is handled by safe-area insets.
+export const TAB_BAR_BOTTOM_MARGIN = 0;
 
 export const TAB_BAR_RESERVED_HEIGHT =
   TAB_BAR_HEIGHT + TAB_BAR_BOTTOM_MARGIN;
@@ -35,7 +36,7 @@ export const TAB_BAR_CONTENT_GAP = 24;
 export const getTabBarContentPadding = (bottomInset = 0) => {
   return (
     TAB_BAR_RESERVED_HEIGHT +
-    bottomInset +
+    Math.max(bottomInset, 0) +
     TAB_BAR_CONTENT_GAP
   );
 };

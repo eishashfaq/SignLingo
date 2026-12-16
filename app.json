@@ -26,7 +26,21 @@
       "expo-status-bar",
       "expo-font",
       "expo-video",
-      "expo-secure-store"
-    ]
+      "expo-secure-store",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "extraProguardRules": "-keepclassmembers class com.google.mediapipe.proto.MediaPipeLoggingProto$SystemInfo {\n    int platform_;\n    int bitField0_;\n    java.lang.String appId_;\n    java.lang.String appVersion_;\n    java.lang.String mediapipeVersion_;\n}\n\n-keepclassmembers class com.google.common.flogger.FluentLogger {\n    public static com.google.common.flogger.FluentLogger forEnclosingClass();\n}\n\n-keep class com.google.common.flogger.backend.system.StackBasedCallerFinder {\n    public java.lang.String findLoggingClass(java.lang.Class);\n}\n\n-keepclassmembers class com.google.mediapipe.proto.** { <fields>; }\n-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite { <fields>; }\n-dontwarn com.google.mediapipe.proto.**"
+          }
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "2f6ba536-a579-47b8-8169-91483d362700"
+      }
+    },
+    "owner": "eishashfaq"
   }
 }

@@ -1,5 +1,5 @@
-
 import React, { useState, useEffect, useRef } from 'react';
+import { useEvent } from 'expo';
 import {
   ActivityIndicator,
   Alert,
@@ -22,11 +22,13 @@ import {
 import { useAppTheme } from '../context/ThemeContext';
 import { SIGN_VIDEOS } from '../data/signVideos';
 import {
-  createFavorite,
-  createHistory,
-  deleteFavorite,
-  getFavorites,
-} from '../services/api';
+  createHistoryOfflineFirst,
+  createFavoriteOfflineFirst,
+  deleteFavoriteOfflineFirst,
+  getFavoriteBySignLabelOfflineFirst,
+  syncPendingOperations,
+} from '../services/offlineData';
+import { useAuth } from '../context/AuthContext';
 
 const SIGNS = ['Hello', 'All', 'Water'];
 
@@ -48,15 +50,24 @@ function LocalSignVideo({
   isPlaying,
   replayToken,
   styles,
+  colors,
 }) {
   const player = useVideoPlayer(source, (videoPlayer) => {
     videoPlayer.loop = true;
+    videoPlayer.timeUpdateEventInterval = 0.25;
     videoPlayer.play();
   });
 
+  const { status } = useEvent(player, 'statusChange', {
+    status: player.status,
+  });
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [progressWidth, setProgressWidth] = useState(0);
+  const [isRetrying, setIsRetrying] = useState(false);
+  const [retryFailed, setRetryFailed] = useState(false);
+  const isMountedRef = useRef(false);
+  const hasPlaybackError = status === 'error' || retryFailed;
 
   useEffect(() => {
     if (isPlaying) {
@@ -68,30 +79,49 @@ function LocalSignVideo({
 
   useEffect(() => {
     if (replayToken > 0) {
+      // expo-video player is an imperative shared object; mutations are intentional.
+      // eslint-disable-next-line react-hooks/immutability
       player.currentTime = 0;
-      setCurrentTime(0);
       player.play();
     }
   }, [replayToken, player]);
 
   useEffect(() => {
-    player.timeUpdateEventInterval = 0.25;
+    isMountedRef.current = true;
 
-    const subscription = player.addListener(
-      'timeUpdate',
-      (event) => {
-        setCurrentTime(event.currentTime);
-
-        if (Number.isFinite(player.duration)) {
-          setDuration(player.duration);
-        }
+    const subscription = player.addListener('timeUpdate', (event) => {
+      setCurrentTime(event.currentTime || 0);
+      const nextDuration = player.duration;
+      if (Number.isFinite(nextDuration)) {
+        setDuration(nextDuration);
       }
-    );
+    });
 
     return () => {
+      isMountedRef.current = false;
       subscription.remove();
     };
   }, [player]);
+
+  const handleRetry = async () => {
+    setIsRetrying(true);
+    setRetryFailed(false);
+
+    try {
+      await player.replaceAsync(source);
+      if (isMountedRef.current) {
+        player.play();
+      }
+    } catch {
+      if (isMountedRef.current) {
+        setRetryFailed(true);
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsRetrying(false);
+      }
+    }
+  };
 
   const handleSeek = (event) => {
     if (!progressWidth || !duration) {
@@ -99,14 +129,9 @@ function LocalSignVideo({
     }
 
     const position = event.nativeEvent.locationX;
-
-    const percentage = Math.max(
-      0,
-      Math.min(1, position / progressWidth)
-    );
-
+    const percentage = Math.max(0, Math.min(1, position / progressWidth));
     const newTime = percentage * duration;
-
+    // eslint-disable-next-line react-hooks/immutability
     player.currentTime = newTime;
     setCurrentTime(newTime);
   };
@@ -118,53 +143,89 @@ function LocalSignVideo({
 
   return (
     <>
-      {/* Video Display */}
       <View style={styles.videoContainer}>
-        <VideoView
-          player={player}
-          style={styles.video}
-          contentFit="contain"
-          nativeControls={false}
-          surfaceType="textureView"
-        />
+        {hasPlaybackError ? (
+          <View style={styles.unavailableContainer}>
+            <Ionicons
+              name="videocam-off-outline"
+              size={35}
+              color={colors.forest}
+            />
+
+            <Text style={styles.unavailableText}>
+              Unable to load video. Please check your internet connection and try again.
+            </Text>
+
+            <View style={styles.retryRow}>
+              <Pressable
+                style={[
+                  styles.retryButton,
+                  isRetrying && styles.disabledButton,
+                ]}
+                onPress={handleRetry}
+                disabled={isRetrying}
+                accessibilityRole="button"
+                accessibilityLabel="Retry video"
+              >
+                <Ionicons
+                  name="refresh"
+                  size={17}
+                  color={colors.deepTeal}
+                />
+                <Text style={styles.controlText}>
+                  {isRetrying ? 'Retrying...' : 'Retry'}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <VideoView
+            player={player}
+            style={styles.video}
+            contentFit="contain"
+            nativeControls={false}
+            surfaceType="textureView"
+          />
+        )}
       </View>
 
-      {/* Playback Progress */}
-      <View style={styles.playbackContainer}>
-        <Pressable
-          style={styles.progressTrack}
-          onLayout={(event) => {
-            setProgressWidth(event.nativeEvent.layout.width);
-          }}
-          onPress={handleSeek}
-          accessibilityRole="adjustable"
-          accessibilityLabel="Video playback progress"
-        >
-          <View
-            style={[
-              styles.progressFill,
-              { width: `${progress}%` },
-            ]}
-          />
+      {!hasPlaybackError && (
+        <View style={styles.playbackContainer}>
+          <Pressable
+            style={styles.progressTrack}
+            onLayout={(event) => {
+              setProgressWidth(event.nativeEvent.layout.width);
+            }}
+            onPress={handleSeek}
+            accessibilityRole="adjustable"
+            accessibilityLabel="Video playback progress"
+          >
+            <View
+              style={[
+                styles.progressFill,
+                { width: `${progress}%` },
+              ]}
+            />
 
-          <View
-            style={[
-              styles.progressThumb,
-              { left: `${progress}%` },
-            ]}
-          />
-        </Pressable>
+            <View
+              style={[
+                styles.progressThumb,
+                { left: `${progress}%` },
+              ]}
+            />
+          </Pressable>
 
-        <View style={styles.timeRow}>
-          <Text style={styles.timeText}>
-            {formatTime(currentTime)}
-          </Text>
+          <View style={styles.timeRow}>
+            <Text style={styles.timeText}>
+              {formatTime(currentTime)}
+            </Text>
 
-          <Text style={styles.timeText}>
-            {formatTime(duration)}
-          </Text>
+            <Text style={styles.timeText}>
+              {formatTime(duration)}
+            </Text>
+          </View>
         </View>
-      </View>
+      )}
     </>
   );
 }
@@ -174,6 +235,7 @@ export default function SignDemonstrationScreen({
   initialSign = 'Hello',
 }) {
   const insets = useSafeAreaInsets();
+  const { user } = useAuth();
 
   const [selectedSign, setSelectedSign] = useState(
     initialSign.trim() || 'Hello'
@@ -195,32 +257,39 @@ export default function SignDemonstrationScreen({
     let active = true;
 
     async function syncFavoriteStatus() {
+      const userId = user?.id == null ? null : String(user.id);
+      if (!userId) return;
       try {
-        const response = await getFavorites({ limit: 100, offset: 0 });
+        const localMatch = await getFavoriteBySignLabelOfflineFirst({
+          userId,
+          signLabel: selectedSign.trim(),
+        });
         if (!active) return;
-        const match = (response?.items || []).find(
-          (item) => item.sign_label.trim().toLowerCase() === normalizedSign
-        );
-        setFavoriteEntry(match || null);
+        setFavoriteEntry(localMatch || null);
       } catch {
         // Non-blocking
       }
     }
 
     syncFavoriteStatus();
+    if (user?.id != null) {
+      syncPendingOperations(String(user.id)).catch(() => {});
+    }
     return () => {
       active = false;
     };
-  }, [normalizedSign]);
+  }, [normalizedSign, selectedSign, user?.id]);
 
   useEffect(() => {
     const label = selectedSign.trim();
-    if (!label || lastRecordedSignRef.current.toLowerCase() === normalizedSign) {
+    const userId = user?.id == null ? null : String(user.id);
+    if (!label || !userId || lastRecordedSignRef.current.toLowerCase() === normalizedSign) {
       return;
     }
 
     lastRecordedSignRef.current = label;
-    createHistory({
+    createHistoryOfflineFirst({
+      userId,
       eventType: 'text_to_sign',
       resultLabel: label,
       metadata: {
@@ -228,20 +297,21 @@ export default function SignDemonstrationScreen({
         has_local_video: Boolean(videoSource),
       },
     }).catch(() => {});
-  }, [selectedSign, normalizedSign, videoSource]);
+  }, [selectedSign, normalizedSign, videoSource, user?.id]);
 
   const handleToggleFavorite = async () => {
     const label = selectedSign.trim();
-    if (!label || favoriteBusy) return;
+    const userId = user?.id == null ? null : String(user.id);
+    if (!label || !userId || favoriteBusy) return;
 
     setFavoriteBusy(true);
     try {
       if (favoriteEntry) {
-        await deleteFavorite(favoriteEntry.id);
+        await deleteFavoriteOfflineFirst({ userId, favoriteId: favoriteEntry.id, signLabel: label });
         setFavoriteEntry(null);
       } else {
-        const created = await createFavorite(label);
-        setFavoriteEntry(created);
+        const result = await createFavoriteOfflineFirst({ userId, signLabel: label });
+        setFavoriteEntry(result?.created || null);
       }
     } catch (error) {
       Alert.alert(
@@ -276,7 +346,6 @@ export default function SignDemonstrationScreen({
       ]}
       showsVerticalScrollIndicator={false}
     >
-      {/* Header */}
       <View style={styles.header}>
         <Pressable
           style={styles.backButton}
@@ -310,14 +379,9 @@ export default function SignDemonstrationScreen({
         </Pressable>
       </View>
 
-      {/* Screen Heading */}
-      <Text style={styles.screenHeading}>
-        Sign Demonstration
-      </Text>
+      <Text style={styles.screenHeading}>Sign Demonstration</Text>
 
-      {/* Demonstration Background Container */}
       <View style={styles.demonstrationBackground}>
-        {/* Video Frame */}
         <View style={styles.videoFrame}>
           {videoSource ? (
             <LocalSignVideo
@@ -326,6 +390,7 @@ export default function SignDemonstrationScreen({
               isPlaying={isPlaying}
               replayToken={replayToken}
               styles={styles}
+              colors={colors}
             />
           ) : (
             <View style={styles.unavailableContainer}>
@@ -340,17 +405,14 @@ export default function SignDemonstrationScreen({
               </Text>
 
               <Text style={styles.unavailableText}>
-                No recording is currently available for "{selectedSign}".
-                Try another word from the available vocabulary.
+                No SL video is currently available for &quot;{selectedSign}&quot;. Try another supported word.
               </Text>
             </View>
           )}
         </View>
 
-        {/* Selected Sign Information */}
         <Text style={styles.signTitle}>{selectedSign}</Text>
 
-        {/* Video Controls */}
         <View style={styles.controlsRow}>
           <Pressable
             style={[
@@ -390,23 +452,20 @@ export default function SignDemonstrationScreen({
         </View>
       </View>
 
-      {/* Suggested Signs */}
       <View style={styles.suggestionsContainer}>
         {SIGNS.map((sign) => (
           <Pressable
             key={sign}
             style={[
               styles.suggestionChip,
-              normalizedSign === sign.toLowerCase() &&
-                styles.selectedChip,
+              normalizedSign === sign.toLowerCase() && styles.selectedChip,
             ]}
             onPress={() => handleSelectSign(sign)}
           >
             <Text
               style={[
                 styles.suggestionText,
-                normalizedSign === sign.toLowerCase() &&
-                  styles.selectedChipText,
+                normalizedSign === sign.toLowerCase() && styles.selectedChipText,
               ]}
             >
               {sign}
@@ -417,7 +476,6 @@ export default function SignDemonstrationScreen({
     </ScrollView>
   );
 }
-
 const createStyles = (colors, isDark) =>
   StyleSheet.create({
     screen: {
@@ -460,20 +518,24 @@ const createStyles = (colors, isDark) =>
     },
 
     demonstrationBackground: {
-      backgroundColor: isDark ? '#253B50' : '#F0F1E8',
+      // Match Translate Result screen card background exactly (dark: colors.white/#1D2A28, light: muted sage #A3B9A0).
+      backgroundColor: isDark ? colors.white : colors.mutedSage,
       borderRadius: 25,
       padding: 12,
       borderWidth: 1,
-      borderColor: isDark ? '#60768A' : '#D9DFD2',
+      // Same color as Replay text (colors.deepTeal).
+      borderColor: colors.deepTeal,
     },
 
     videoFrame: {
       width: '100%',
-      backgroundColor: isDark ? '#253B50' : '#FFF9F0',
+      // Match Translate Result screen card background exactly (same theme-aware values).
+      backgroundColor: isDark ? colors.white : colors.mutedSage,
       borderRadius: 22,
       padding: 10,
       borderWidth: 1.5,
-      borderColor: isDark ? '#60768A' : '#243B59',
+      // Same color as Replay text (colors.deepTeal).
+      borderColor: colors.deepTeal,
       shadowColor: '#142D4E',
       shadowOffset: {
         width: 0,
@@ -487,7 +549,8 @@ const createStyles = (colors, isDark) =>
     videoContainer: {
       width: '100%',
       height: 260,
-      backgroundColor: isDark ? '#465A53' : '#E8E9DC',
+      // Match Translate Result screen card background exactly (dark: colors.white/#1D2A28, light: muted sage #A3B9A0).
+      backgroundColor: isDark ? colors.white : colors.mutedSage,
       borderRadius: 18,
       overflow: 'hidden',
       justifyContent: 'center',
@@ -565,6 +628,26 @@ const createStyles = (colors, isDark) =>
       lineHeight: 18,
     },
 
+    retryRow: {
+      flexDirection: 'row',
+      justifyContent: 'center',
+      marginTop: 17,
+    },
+
+    retryButton: {
+      minWidth: 120,
+      height: 40,
+      paddingHorizontal: 16,
+      borderWidth: 1,
+      borderColor: colors.deepTeal,
+      borderRadius: 22,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 7,
+      backgroundColor: isDark ? colors.white : 'transparent',
+    },
+
     signTitle: {
       color: colors.forest,
       fontSize: 19,
@@ -618,7 +701,7 @@ const createStyles = (colors, isDark) =>
     },
 
     selectedChip: {
-      backgroundColor: colors.forest,
+      backgroundColor: '#173F3B',
     },
 
     suggestionText: {
@@ -631,3 +714,5 @@ const createStyles = (colors, isDark) =>
       color: '#FFFFFF',
     },
   });
+
+

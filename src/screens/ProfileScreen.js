@@ -12,18 +12,27 @@ import {
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useBottomTabBarHeight } from '@react-navigation/bottom-tabs';
 
-import { SCREEN_HORIZONTAL_MARGIN } from '../constants/layout';
+import {
+  SCREEN_HORIZONTAL_MARGIN,
+  getTabBarContentPadding,
+} from '../constants/layout';
 import { useAuth } from '../context/AuthContext';
 import { useAppTheme } from '../context/ThemeContext';
 import { getFavorites, getHistory } from '../services/api';
+import {
+  getCachedHistoryTotal,
+  getCachedFavoritesTotal,
+  refreshHistoryFromServer,
+  refreshFavoritesFromServer,
+  syncPendingOperations,
+} from '../services/offlineData';
 import { computeDaysActive } from '../utils/formatters';
 
 const PROFILE_OPTIONS = [
   {
     title: 'Edit profile',
-    subtitle: 'Name, display name and phone',
+    subtitle: 'Edit your profile',
     icon: 'person-outline',
   },
   {
@@ -33,7 +42,7 @@ const PROFILE_OPTIONS = [
   },
   {
     title: 'Settings',
-    subtitle: 'Sound, privacy and more',
+    subtitle: 'Appearance and other',
     icon: 'settings-outline',
   },
 ];
@@ -82,7 +91,6 @@ function ProfileOption({ item, onPress, colors }) {
 export default function ProfileScreen() {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
-  const tabBarHeight = useBottomTabBarHeight();
 
   const { colors } = useAppTheme();
   const { user, refreshProfile } = useAuth();
@@ -91,29 +99,88 @@ export default function ProfileScreen() {
     favorites: null,
   });
   const [loadingStats, setLoadingStats] = useState(false);
+  const hasLoadedStatsRef = React.useRef(false);
 
   useFocusEffect(
     useCallback(() => {
       let active = true;
 
       async function loadProfileSummary() {
-        setLoadingStats(true);
+        // Silent refresh on return navigation prevents stat placeholder/layout flicker.
+        const showLoading = !hasLoadedStatsRef.current;
+        if (showLoading) setLoadingStats(true);
+        const userId = user?.id == null ? null : String(user.id);
         try {
-          const [historyRes, favoritesRes] = await Promise.all([
-            getHistory({ limit: 1, offset: 0 }),
-            getFavorites({ limit: 1, offset: 0 }),
-          ]);
-          refreshProfile().catch(() => {});
-          if (active) {
-            setStats({
-              translations: historyRes?.total ?? 0,
-              favorites: favoritesRes?.total ?? 0,
-            });
+          // Offline-first: show cached totals immediately when available.
+          if (userId) {
+            const [cachedHistoryTotal, cachedFavoritesTotal] = await Promise.all([
+              getCachedHistoryTotal({ userId }),
+              getCachedFavoritesTotal({ userId }),
+            ]);
+            if (active) {
+              setStats((prev) => ({
+                translations:
+                  typeof cachedHistoryTotal === 'number' ? cachedHistoryTotal : prev.translations,
+                favorites:
+                  typeof cachedFavoritesTotal === 'number' ? cachedFavoritesTotal : prev.favorites,
+              }));
+              hasLoadedStatsRef.current = true;
+            }
+          }
+
+          // Best-effort background sync/refresh from server (preserves existing behavior).
+          if (userId) {
+            syncPendingOperations(userId).catch(() => {});
+            try {
+              const [historyRes, favoritesRes] = await Promise.all([
+                refreshHistoryFromServer({ userId, limit: 50, offset: 0, eventType: null }),
+                refreshFavoritesFromServer({ userId, limit: 100, offset: 0 }),
+              ]);
+              refreshProfile().catch(() => {});
+              if (active) {
+                setStats({
+                  translations: historyRes?.total ?? historyRes?.items?.length ?? 0,
+                  favorites: favoritesRes?.total ?? favoritesRes?.items?.length ?? 0,
+                });
+                hasLoadedStatsRef.current = true;
+              }
+            } catch {
+              // Fallback to direct count endpoints when refresh path fails.
+              try {
+                const [historyRes, favoritesRes] = await Promise.all([
+                  getHistory({ limit: 1, offset: 0 }),
+                  getFavorites({ limit: 1, offset: 0 }),
+                ]);
+                refreshProfile().catch(() => {});
+                if (active) {
+                  setStats({
+                    translations: historyRes?.total ?? 0,
+                    favorites: favoritesRes?.total ?? 0,
+                  });
+                  hasLoadedStatsRef.current = true;
+                }
+              } catch {
+                // Keep existing/cached counts if network fails temporarily.
+              }
+            }
+          } else {
+            const [historyRes, favoritesRes] = await Promise.all([
+              getHistory({ limit: 1, offset: 0 }),
+              getFavorites({ limit: 1, offset: 0 }),
+            ]);
+            refreshProfile().catch(() => {});
+            if (active) {
+              setStats({
+                translations: historyRes?.total ?? 0,
+                favorites: favoritesRes?.total ?? 0,
+              });
+              hasLoadedStatsRef.current = true;
+            }
           }
         } catch {
           // Keep existing counts if network fails temporarily
         } finally {
-          if (active) {
+          if (active && showLoading) {
             setLoadingStats(false);
           }
         }
@@ -123,9 +190,8 @@ export default function ProfileScreen() {
       return () => {
         active = false;
       };
-    }, [refreshProfile])
+    }, [refreshProfile, user])
   );
-
   const handleOptionPress = (title) => {
     if (title === 'Edit profile') {
       navigation.navigate('EditProfile');
@@ -162,7 +228,7 @@ export default function ProfileScreen() {
         contentContainerStyle={[
           styles.scrollContent,
           {
-            paddingBottom: tabBarHeight + 40,
+            paddingBottom: getTabBarContentPadding(insets.bottom),
           },
         ]}
       >

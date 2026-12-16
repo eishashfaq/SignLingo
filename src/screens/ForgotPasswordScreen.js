@@ -175,7 +175,7 @@ export default function ForgotPasswordScreen({ onLogin }) {
 
             <Text style={styles.subtitle}>
               {step === 'request'
-                ? "Enter your registered email address and we'll send password reset instructions if an email provider is configured."
+                ? "Enter your registered email address and we'll send password reset instructions."
                 : 'Enter the reset token from your email along with your new password.'}
             </Text>
 
@@ -382,11 +382,11 @@ export default function ForgotPasswordScreen({ onLogin }) {
                 Keyboard.dismiss();
                 onLogin?.();
               }}
+              accessibilityRole="button"
+              accessibilityLabel="Back to Login"
             >
-              <Text style={styles.backText}>
-                <Text style={styles.backArrow}>‹ </Text>
-                Back to Log In
-              </Text>
+              <Text style={styles.backArrow}>← </Text>
+              <Text style={styles.backText}>Back to Login</Text>
             </Pressable>
 
           </View>
@@ -561,6 +561,9 @@ const styles = StyleSheet.create({
   backButton: {
     marginTop: 22,
     padding: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 
   backText: {
@@ -570,7 +573,10 @@ const styles = StyleSheet.create({
   },
 
   backArrow: {
-    fontSize: 20,
-    fontWeight: '400',
+    fontSize: 18,
+    fontWeight: '600',
+    color: colors.teal,
+    marginRight: 4,
   },
 });
+

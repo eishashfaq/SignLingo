@@ -25,6 +25,7 @@ import { useAppTheme } from '../context/ThemeContext';
 
 import {
   SCREEN_HORIZONTAL_MARGIN,
+  getTabBarContentPadding,
 } from '../constants/layout';
 
 export default function EditProfileScreen({ navigation }) {
@@ -83,7 +84,9 @@ export default function EditProfileScreen({ navigation }) {
     <View style={styles.safeArea}>
       <KeyboardAvoidingView
         style={styles.keyboardView}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        // Android: 'height' resizes the screen during stack push/pop transitions and causes visible jumps.
+        // Keep padding on iOS only; Android uses scroll/padding adjustments.
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         keyboardVerticalOffset={0}
       >
         <ScrollView
@@ -91,7 +94,7 @@ export default function EditProfileScreen({ navigation }) {
             styles.scrollContent,
             {
               paddingTop: insets.top + 10,
-              paddingBottom: Math.max(insets.bottom, 20) + 28,
+              paddingBottom: getTabBarContentPadding(insets.bottom),
             },
           ]}
           keyboardShouldPersistTaps="handled"
@@ -246,7 +249,6 @@ const createStyles = (colors) =>
 
     container: {
       flexGrow: 1,
-      paddingBottom: 20,
     },
 
     header: {

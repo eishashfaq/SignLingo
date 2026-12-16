@@ -178,7 +178,8 @@ const createStyles = (colors, isDark) =>
     },
 
     selectedChip: {
-      backgroundColor: colors.forest,
+      // Fixed dark teal so selected text stays fully white in both modes.
+      backgroundColor: '#173F3B',
     },
 
     suggestionText: {

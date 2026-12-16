@@ -1,5 +1,4 @@
-
-import React from 'react';
+﻿import React from 'react';
 import {
   View,
   Text,
@@ -12,37 +11,39 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
-  COLORS,
   SCREEN_HORIZONTAL_MARGIN,
   getTabBarContentPadding,
 } from '../constants/layout';
+import { useAppTheme } from '../context/ThemeContext';
 
 const LEVELS = [
   {
     id: '1',
-    title: '1 · Beginner',
-    subtitle: '5 categories · 62% done',
-    background: COLORS.softSage,
+    title: '1. Beginner',
+    subtitle: 'Alphabet, numbers, greetings',
+    backgroundKey: 'softSage',
     locked: false,
   },
   {
     id: '2',
-    title: '2 · Intermediate',
+    title: '2. Intermediate',
     subtitle: 'Complete Level 1 to unlock',
-    background: '#E8EDE4',
+    backgroundKey: 'muted',
     locked: true,
   },
   {
     id: '3',
-    title: '3 · Advanced',
+    title: '3. Advanced',
     subtitle: 'Locked',
-    background: '#F0EDE3',
+    backgroundKey: 'muted2',
     locked: true,
   },
 ];
 
 export default function LearningLevelsScreen({ navigation }) {
   const insets = useSafeAreaInsets();
+  const { colors, isDark } = useAppTheme();
+  const styles = createStyles(colors, isDark);
 
   return (
     <ScrollView
@@ -56,33 +57,37 @@ export default function LearningLevelsScreen({ navigation }) {
       ]}
       showsVerticalScrollIndicator={false}
     >
-      {/* Back Arrow Only */}
       <Pressable
         style={styles.backButton}
         onPress={() => navigation.goBack()}
         accessibilityRole="button"
-        accessibilityLabel="Back to Learn SL"
+        accessibilityLabel="Back to Learn"
       >
-        <Ionicons
-          name="arrow-back"
-          size={22}
-          color={COLORS.forest}
-        />
+        <Ionicons name="arrow-back" size={22} color={colors.forest} />
       </Pressable>
 
-      {/* Page Heading */}
       <View style={styles.header}>
-        <Text style={styles.title}>Your path</Text>
+        <Text style={styles.title}>Your Path</Text>
+        <Text style={styles.subtitle}>Start with Beginner and learn at your own pace.</Text>
       </View>
 
-      {/* Learning Levels */}
       <View style={styles.levelsContainer}>
         {LEVELS.map((level) => (
           <Pressable
             key={level.id}
             style={[
               styles.levelCard,
-              { backgroundColor: level.background },
+              {
+                backgroundColor:
+                  level.backgroundKey === 'softSage'
+                    ? colors.softSage
+                    : isDark
+                    ? '#243332'
+                    : level.backgroundKey === 'muted'
+                    ? '#E8EDE4'
+                    : '#F0EDE3',
+                opacity: level.locked ? 0.75 : 1,
+              },
             ]}
             disabled={level.locked}
             onPress={() => navigation.navigate('LearningCategories')}
@@ -90,14 +95,14 @@ export default function LearningLevelsScreen({ navigation }) {
             accessibilityLabel={`${level.title}, ${level.subtitle}`}
           >
             <View style={styles.levelDetails}>
-              <Text style={styles.levelTitle}>
-                {level.title}
-              </Text>
-
-              <Text style={styles.levelSubtitle}>
-                {level.subtitle}
-              </Text>
+              <Text style={styles.levelTitle}>{level.title}</Text>
+              <Text style={styles.levelSubtitle}>{level.subtitle}</Text>
             </View>
+            {level.locked ? (
+              <Ionicons name="lock-closed-outline" size={20} color={colors.deepTeal} />
+            ) : (
+              <Ionicons name="chevron-forward" size={20} color={colors.deepTeal} />
+            )}
           </Pressable>
         ))}
       </View>
@@ -105,60 +110,31 @@ export default function LearningLevelsScreen({ navigation }) {
   );
 }
 
-const styles = StyleSheet.create({
-  screen: {
-    flex: 1,
-    backgroundColor: COLORS.ivory,
-  },
-
-  content: {
-    paddingHorizontal: SCREEN_HORIZONTAL_MARGIN,
-  },
-
-  backButton: {
-    width: 35,
-    height: 35,
-    justifyContent: 'center',
-    alignItems: 'flex-start',
-    marginBottom: 20,
-  },
-
-  header: {
-    marginBottom: 22,
-  },
-
-  title: {
-    fontSize: 23,
-    fontWeight: '800',
-    color: COLORS.forest,
-  },
-
-  levelsContainer: {
-    gap: 15,
-  },
-
-  levelCard: {
-    minHeight: 92,
-    borderRadius: 15,
-    paddingHorizontal: 17,
-    paddingVertical: 16,
-    justifyContent: 'center',
-  },
-
-  levelDetails: {
-    flex: 1,
-    justifyContent: 'center',
-  },
-
-  levelTitle: {
-    fontSize: 15,
-    fontWeight: '800',
-    color: COLORS.forest,
-  },
-
-  levelSubtitle: {
-    fontSize: 11,
-    color: COLORS.deepTeal,
-    marginTop: 7,
-  },
-});
+const createStyles = (colors) =>
+  StyleSheet.create({
+    screen: { flex: 1, backgroundColor: colors.ivory },
+    content: { paddingHorizontal: SCREEN_HORIZONTAL_MARGIN },
+    backButton: {
+      width: 35,
+      height: 35,
+      justifyContent: 'center',
+      alignItems: 'flex-start',
+      marginBottom: 10,
+    },
+    header: { marginBottom: 22 },
+    title: { fontSize: 25, fontWeight: '800', color: colors.forest },
+    subtitle: { fontSize: 12, color: colors.deepTeal, marginTop: 6, lineHeight: 18 },
+    levelsContainer: { gap: 15 },
+    levelCard: {
+      minHeight: 92,
+      borderRadius: 15,
+      paddingHorizontal: 17,
+      paddingVertical: 16,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+    },
+    levelDetails: { flex: 1, justifyContent: 'center', paddingRight: 12 },
+    levelTitle: { fontSize: 15, fontWeight: '800', color: colors.forest },
+    levelSubtitle: { fontSize: 11, color: colors.deepTeal, marginTop: 7 },
+  });

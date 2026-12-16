@@ -1,5 +1,4 @@
-
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
@@ -11,24 +10,54 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { VideoView, useVideoPlayer } from 'expo-video';
-import { useFocusEffect, useNavigation } from '@react-navigation/native';
+import { useFocusEffect, useIsFocused, useNavigation } from '@react-navigation/native';
 import { useBottomTabBarHeight } from '@react-navigation/bottom-tabs';
 import { useAuth } from '../context/AuthContext';
 import { useAppTheme } from '../context/ThemeContext';
 
 import {
   checkBackendHealth,
-  getHistory,
   getRecognitionStatus,
   getTranslationStatus,
 } from '../services/api';
-import { SIGN_VIDEOS } from '../data/signVideos';
 import {
-  computeDaysActive,
+  loadHistoryOfflineFirst,
+  refreshHistoryFromServer,
+  syncPendingOperations,
+} from '../services/offlineData';
+import {
+  ensureSignOfDayCached,
+  resolveSignOfDaySource,
+} from '../services/signOfDayCache';
+import { SIGN_VIDEOS } from '../data/signVideos';
+import { COLORS } from '../constants/layout';
+import {
   formatEventTypeIcon,
   formatEventTypeLabel,
   formatTimestamp,
 } from '../utils/formatters';
+
+// Account-scoped in-memory cache. Never reuse across users.
+let recentHistoryCache = { userId: null, items: [] };
+
+function getCachedItemsForAccount(userId) {
+  if (!userId) return null;
+  if (
+    recentHistoryCache.userId === userId &&
+    Array.isArray(recentHistoryCache.items)
+  ) {
+    return recentHistoryCache.items;
+  }
+  return null;
+}
+
+function setCachedItemsForAccount(userId, items) {
+  if (!userId) {
+    recentHistoryCache = { userId: null, items: [] };
+    return;
+  }
+  recentHistoryCache = { userId: String(userId), items: Array.isArray(items) ? items : [] };
+}
 
 function getLocalDateKey() {
   const date = new Date();
@@ -102,14 +131,62 @@ export default function HomeScreen() {
   const { colors, isDark } = useAppTheme();
   const { user } = useAuth();
 
-  const [recentItems, setRecentItems] = useState([]);
-  const [loadingRecent, setLoadingRecent] = useState(true);
-  const [recentError, setRecentError] = useState('');
+  // Stable per-account key. If unavailable, do not use cache.
+  const accountId = user?.id != null ? String(user.id) : null;
+  const currentAccountIdRef = useRef(accountId);
+  useEffect(() => {
+    currentAccountIdRef.current = accountId;
+  }, [accountId]);
+
+  const initialCachedItems = getCachedItemsForAccount(accountId);
+  // State is tagged with the account it belongs to so we never render another
+  // account's records, even for a brief render before effects run.
+  const [recentState, setRecentState] = useState(() => ({
+    accountId,
+    items: initialCachedItems || [],
+    error: '',
+    loading: !Array.isArray(initialCachedItems),
+  }));
   const [dailyDateKey, setDailyDateKey] = useState(getLocalDateKey);
+  const [dailySignState, setDailySignState] = useState({
+    word: null,
+    videoUri: null,
+    source: 'init',
+  });
+  const dailySignRequestRef = useRef(0);
+  const isScreenFocused = useIsFocused();
+  const isScreenFocusedRef = useRef(isScreenFocused);
+  const appStateRef = useRef(AppState.currentState);
+
+  useEffect(() => {
+    isScreenFocusedRef.current = isScreenFocused;
+  }, [isScreenFocused]);
+
+  // Render-time guard: if auth account changed, do not show stale state.
+  const hasCurrentAccountCache = Array.isArray(getCachedItemsForAccount(accountId));
+  const recentItems =
+    recentState.accountId === accountId
+      ? recentState.items
+      : (hasCurrentAccountCache ? getCachedItemsForAccount(accountId) : []);
+  const recentError =
+    recentState.accountId === accountId ? recentState.error : '';
+  const loadingRecent =
+    recentState.accountId === accountId
+      ? recentState.loading
+      : accountId
+        ? !hasCurrentAccountCache
+        : false;
 
   const styles = createStyles(colors, isDark);
 
-  const dailySign = getDailySign(dailyDateKey);
+  const intendedDailySign = getDailySign(dailyDateKey);
+  // Prefer resolved/cached local sign; fall back to intended remote selection; keep last cached on offline date change.
+  const dailySign =
+    dailySignState?.videoUri && dailySignState?.word
+      ? { word: dailySignState.word, videoUrl: dailySignState.videoUri }
+      : intendedDailySign?.videoUrl
+        ? intendedDailySign
+        : null;
 
   const dailyPlayer = useVideoPlayer(
     dailySign?.videoUrl || null,
@@ -121,13 +198,150 @@ export default function HomeScreen() {
   );
 
   useEffect(() => {
+    let active = true;
+    const requestId = ++dailySignRequestRef.current;
+    const intended = getDailySign(dailyDateKey);
+
+    async function resolveAndCacheDailySign() {
+      // 1) Resolve local cache / safe fallback first for offline availability.
+      try {
+        const resolved = await resolveSignOfDaySource({
+          dateKey: dailyDateKey,
+          word: intended?.word || '',
+          remoteUrl: intended?.videoUrl || '',
+        });
+
+        if (!active || requestId !== dailySignRequestRef.current) return;
+
+        if (resolved?.videoUri && resolved?.word) {
+          setDailySignState({
+            word: resolved.word,
+            videoUri: resolved.videoUri,
+            source: resolved.source || 'resolved',
+          });
+        } else {
+          // No remote and no valid cache: keep previous valid cached sign if present.
+          setDailySignState((prev) =>
+            prev?.videoUri && prev?.word
+              ? prev
+              : { word: null, videoUri: null, source: 'unavailable' }
+          );
+        }
+      } catch {
+        if (!active || requestId !== dailySignRequestRef.current) return;
+        // On resolution error, preserve previous valid cached sign.
+        setDailySignState((prev) =>
+          prev?.videoUri && prev?.word
+            ? prev
+            : { word: null, videoUri: null, source: 'unavailable' }
+        );
+      }
+
+      // 2) Background download/cache for intended selection (only when remote URL exists).
+      if (intended?.videoUrl && intended?.word) {
+        try {
+          const ensured = await ensureSignOfDayCached({
+            dateKey: dailyDateKey,
+            word: intended.word,
+            remoteUrl: intended.videoUrl,
+          });
+
+          if (!active || requestId !== dailySignRequestRef.current) return;
+
+          const cached = ensured?.cache;
+          // Guard against stale async completion: only adopt result for the current intended remote URL.
+          if (cached?.localUri && cached?.remoteUrl === intended.videoUrl) {
+            const nextUri = cached.localUri;
+            const nextWord = intended.word || cached.word;
+            setDailySignState((prev) => {
+              if (
+                prev?.videoUri === nextUri &&
+                prev?.word === nextWord &&
+                prev?.source === 'local-cache'
+              ) {
+                return prev;
+              }
+              return {
+                word: nextWord,
+                videoUri: nextUri,
+                source: 'local-cache',
+              };
+            });
+          }
+          // On failure, keep existing resolved/cached state.
+        } catch {
+          // Background caching failure is non-blocking; keep previous/cached playback.
+        }
+      }
+    }
+
+    resolveAndCacheDailySign();
+    return () => {
+      active = false;
+    };
+  }, [dailyDateKey]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!dailySign?.videoUrl) {
+        return undefined;
+      }
+
+      try {
+        dailyPlayer.play();
+      } catch {
+        // Player may be unavailable during navigation transitions.
+      }
+
+      return () => {
+        try {
+          dailyPlayer.pause();
+        } catch {
+          // Player may already be released during teardown.
+        }
+      };
+    }, [dailyPlayer, dailySign?.videoUrl])
+  );
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      const prevState = appStateRef.current;
+      appStateRef.current = nextState;
+
+      if (nextState === 'background' || nextState === 'inactive') {
+        try {
+          dailyPlayer.pause();
+        } catch {
+          // Player may be unavailable during lifecycle transitions.
+        }
+        return;
+      }
+
+      if (nextState === 'active') {
+        // Preserve existing app-active date refresh.
+        setDailyDateKey(getLocalDateKey());
+
+        const wasBackgroundOrInactive = prevState === 'background' || prevState === 'inactive';
+        if (wasBackgroundOrInactive && isScreenFocusedRef.current && dailySign?.videoUrl) {
+          try {
+            dailyPlayer.play();
+          } catch {
+            // Player may be unavailable during lifecycle transitions.
+          }
+        }
+      }
+    });
+
+    return () => subscription.remove();
+  }, [dailyPlayer, dailySign?.videoUrl]);
+
+  useEffect(() => {
     async function checkStatus() {
       try {
-        await Promise.all([
-          checkBackendHealth(),
-          getRecognitionStatus(),
-          getTranslationStatus(),
-        ]);
+        // Fire-and-forget: status checks are informational and should not block UI.
+        checkBackendHealth().catch(() => {});
+        getRecognitionStatus().catch(() => {});
+        getTranslationStatus().catch(() => {});
       } catch {
         // Backend status check is non-blocking
       }
@@ -136,75 +350,173 @@ export default function HomeScreen() {
     checkStatus();
   }, []);
 
-  useEffect(() => {
-    const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
-        setDailyDateKey(getLocalDateKey());
-      }
-    });
 
-    return () => subscription.remove();
-  }, []);
 
   useFocusEffect(
     useCallback(() => {
       let active = true;
+      const requestAccountId = accountId;
 
       setDailyDateKey(getLocalDateKey());
 
       async function loadRecentHistory() {
-        setLoadingRecent(true);
-        setRecentError('');
+        // No stable account id: do not use cache or stale data.
+        if (!requestAccountId) {
+          setCachedItemsForAccount(null, []);
+          if (active && currentAccountIdRef.current === requestAccountId) {
+            setRecentState({
+              accountId: requestAccountId,
+              items: [],
+              error: '',
+              loading: false,
+            });
+          }
+          return;
+        }
+
+        // Non-blocking diagnostics/sync.
+        checkBackendHealth().catch(() => {});
+        getTranslationStatus().catch(() => {});
+        getRecognitionStatus().catch(() => {});
+        syncPendingOperations(requestAccountId).catch(() => {});
+
+        const cachedItems = getCachedItemsForAccount(requestAccountId);
+        const hasSameAccountCache = Array.isArray(cachedItems);
+
+        if (!hasSameAccountCache) {
+          // Never show another account's records while loading this account.
+          setCachedItemsForAccount(null, []);
+          if (active && currentAccountIdRef.current === requestAccountId) {
+            setRecentState({
+              accountId: requestAccountId,
+              items: [],
+              error: '',
+              loading: true,
+            });
+          }
+        } else {
+          // Warm cache for same account: render immediately, refresh in background.
+          if (active && currentAccountIdRef.current === requestAccountId) {
+            setRecentState({
+              accountId: requestAccountId,
+              items: cachedItems,
+              error: '',
+              loading: false,
+            });
+          }
+        }
 
         try {
-          const response = await getHistory({ limit: 2, offset: 0 });
+          // 1) Local persistent cache first (shared with History screen).
+          const local = await loadHistoryOfflineFirst({
+            userId: requestAccountId,
+            eventType: null,
+            limit: 2,
+            offset: 0,
+          });
+          const localItems = Array.isArray(local?.items) ? local.items : [];
+          if (active && currentAccountIdRef.current === requestAccountId) {
+            setCachedItemsForAccount(requestAccountId, localItems);
+            setRecentState({
+              accountId: requestAccountId,
+              items: localItems,
+              error: '',
+              loading: false,
+            });
+          }
 
-          if (active) {
-            setRecentItems(response?.items || []);
+          // 2) Background server refresh.
+          try {
+            const refreshed = await refreshHistoryFromServer({
+              userId: requestAccountId,
+              eventType: null,
+              limit: 2,
+              offset: 0,
+            });
+            const items = Array.isArray(refreshed?.items) ? refreshed.items : [];
+            if (!active || currentAccountIdRef.current !== requestAccountId) return;
+            setCachedItemsForAccount(requestAccountId, items);
+            setRecentState({
+              accountId: requestAccountId,
+              items,
+              error: '',
+              loading: false,
+            });
+          } catch (error) {
+            if (!active || currentAccountIdRef.current !== requestAccountId) return;
+            const sameAccountCachedItems = getCachedItemsForAccount(requestAccountId);
+            if (Array.isArray(sameAccountCachedItems) && sameAccountCachedItems.length > 0) {
+              setRecentState({
+                accountId: requestAccountId,
+                items: sameAccountCachedItems,
+                error: '',
+                loading: false,
+              });
+            } else if (localItems.length > 0) {
+              setRecentState({
+                accountId: requestAccountId,
+                items: localItems,
+                error: '',
+                loading: false,
+              });
+            } else {
+              setRecentState({
+                accountId: requestAccountId,
+                items: [],
+                error: error?.message || 'Failed to load recent history.',
+                loading: false,
+              });
+            }
           }
         } catch (error) {
-          if (active) {
-            setRecentError(
-              error?.message || 'Unable to load recent activity.'
-            );
+          if (!active || currentAccountIdRef.current !== requestAccountId) {
+            return;
           }
-        } finally {
-          if (active) {
-            setLoadingRecent(false);
+
+          // A failed request for current account must not expose another account's data.
+          // Keep same-account cached data if it exists; otherwise show error state.
+          const sameAccountCachedItems = getCachedItemsForAccount(requestAccountId);
+          if (Array.isArray(sameAccountCachedItems)) {
+            setRecentState({
+              accountId: requestAccountId,
+              items: sameAccountCachedItems,
+              error: '',
+              loading: false,
+            });
+          } else {
+            setCachedItemsForAccount(null, []);
+            setRecentState({
+              accountId: requestAccountId,
+              items: [],
+              error: error?.message || 'Failed to load recent history.',
+              loading: false,
+            });
           }
         }
       }
 
       loadRecentHistory();
-
       return () => {
         active = false;
       };
-    }, [])
+    }, [accountId])
   );
 
   const displayName = user?.display_name || user?.full_name || 'Learner';
-  const daysActive = computeDaysActive(user?.created_at);
 
   return (
     <ScrollView
       style={styles.screen}
       contentContainerStyle={[
         styles.content,
-        { paddingBottom: tabBarHeight + 12 },
+        { paddingBottom: tabBarHeight + 24 },
       ]}
       showsVerticalScrollIndicator={false}
     >
       {/* Header */}
       <View style={styles.header}>
-        <View>
-          <Text style={styles.greeting}>Assalam o Alaikum,</Text>
-          <Text style={styles.name}>{displayName}</Text>
-        </View>
-
-        <View style={styles.dayBadge}>
-          <Text style={styles.dayText}>Day {daysActive}</Text>
-        </View>
+        <Text style={styles.greeting}>Assalam o Alaikum,</Text>
+        <Text style={styles.name}>{displayName}</Text>
       </View>
 
       {/* Sign of the Day */}
@@ -260,7 +572,7 @@ export default function HomeScreen() {
           styles={styles}
           onPress={() =>
             navigation.navigate('Translate', {
-              openTextToSign: true,
+              translateRequest: { mode: 'textToSign', timestamp: Date.now() },
             })
           }
         />
@@ -333,9 +645,6 @@ const createStyles = (colors, isDark) =>
     },
 
     header: {
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      alignItems: 'center',
       marginBottom: 19,
     },
 
@@ -351,19 +660,6 @@ const createStyles = (colors, isDark) =>
       marginTop: 2,
     },
 
-    dayBadge: {
-      backgroundColor: colors.marigold,
-      paddingHorizontal: 12,
-      paddingVertical: 6,
-      borderRadius: 16,
-    },
-
-    dayText: {
-      color: '#173F3B',
-      fontSize: 11,
-      fontWeight: '700',
-    },
-
     signCard: {
       backgroundColor: isDark ? colors.softSage : colors.deepTeal,
       borderRadius: 15,
@@ -371,6 +667,9 @@ const createStyles = (colors, isDark) =>
       minHeight: 225,
       alignItems: 'center',
       marginBottom: 12,
+      borderWidth: 2,
+      // Dark Mode: match bottom nav bar color (COLORS.forest / #173F3B). Light Mode unchanged.
+      borderColor: isDark ? COLORS.forest : '#E6D8A8',
     },
 
     cardLabel: {
@@ -387,7 +686,8 @@ const createStyles = (colors, isDark) =>
       borderRadius: 22,
       borderWidth: 1.5,
       borderColor: isDark ? '#60768A' : '#243B59',
-      backgroundColor: '#FFF9F0',
+      // Light Mode matches Dashboard Recent cards (colors.white = #FFFFFF); Dark Mode preserved as navbar forest.
+      backgroundColor: isDark ? COLORS.forest : colors.white,
     },
 
     videoContainer: {
@@ -458,26 +758,27 @@ const createStyles = (colors, isDark) =>
     recentCard: {
       backgroundColor: colors.softSage,
       borderRadius: 14,
-      padding: 13,
+      paddingVertical: 10,
+      paddingHorizontal: 13,
     },
 
     recentHeading: {
       color: colors.forest,
       fontSize: 15,
       fontWeight: '800',
-      marginBottom: 10,
+      marginBottom: 8,
     },
 
     recentList: {
-      gap: 12,
+      gap: 9,
     },
 
     historyCard: {
-      minHeight: 76,
+      minHeight: 70,
       backgroundColor: colors.white,
       borderRadius: 13,
       paddingHorizontal: 12,
-      paddingVertical: 12,
+      paddingVertical: 9,
       flexDirection: 'row',
       alignItems: 'center',
       borderWidth: 1,
@@ -524,7 +825,7 @@ const createStyles = (colors, isDark) =>
     },
 
     recentEmptyState: {
-      paddingVertical: 18,
+      paddingVertical: 12,
       alignItems: 'center',
     },
 
@@ -533,6 +834,6 @@ const createStyles = (colors, isDark) =>
       color: colors.forest,
       opacity: 0.72,
       lineHeight: 18,
-      paddingVertical: 6,
+      paddingVertical: 2,
     },
   });

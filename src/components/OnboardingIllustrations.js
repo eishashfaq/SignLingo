@@ -1,6 +1,7 @@
 
 import React from 'react';
 import { View, Text, Image, StyleSheet } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { colors } from '../constants/colors';
 
 const LOGO = require('../../assets/images/signlingo-logo-final.png');
@@ -107,7 +108,7 @@ export function TranslateIllustration({ width, height }) {
             />
           </View>
 
-          <Text style={[styles.arrow, { fontSize: box * 0.5 }]}>→</Text>
+          <Ionicons name="arrow-forward" size={Math.round(box * 0.45)} color={colors.teal} style={styles.arrow} />
 
           <View style={[styles.textChip, { backgroundColor: colors.sage }]}>
             <Text style={{ fontSize: fs, fontWeight: '700', color: colors.forest }}>
@@ -140,7 +141,7 @@ export function TranslateIllustration({ width, height }) {
             </Text>
           </View>
 
-          <Text style={[styles.arrow, { fontSize: box * 0.5 }]}>→</Text>
+          <Ionicons name="arrow-forward" size={Math.round(box * 0.45)} color={colors.teal} style={styles.arrow} />
 
           <View style={[styles.signTile, { width: box, height: box }]}>
             <Image
@@ -149,7 +150,7 @@ export function TranslateIllustration({ width, height }) {
               resizeMode="contain"
             />
             <View style={styles.playBadge}>
-              <Text style={styles.playText}>▶</Text>
+              <Ionicons name="play" size={10} color={colors.ivory} style={styles.playIcon} />
             </View>
           </View>
         </View>
@@ -202,14 +203,14 @@ export function LearnIllustration({ width, height }) {
               },
             ]}
           >
-            <Text style={{ fontSize: emojiSize }}>👋</Text>
+            <Ionicons name="hand-left-outline" size={Math.round(emojiSize * 0.9)} color={colors.forest} />
           </View>
 
           <Text style={styles.personLabel}>Sign</Text>
         </View>
 
         <View style={styles.connectionContainer}>
-          <Text style={styles.connectionArrow}>↔</Text>
+          <Ionicons name="swap-horizontal" size={32} color={colors.teal} />
         </View>
 
         <View style={styles.personContainer}>
@@ -224,7 +225,7 @@ export function LearnIllustration({ width, height }) {
               },
             ]}
           >
-            <Text style={{ fontSize: emojiSize }}>💬</Text>
+            <Ionicons name="chatbubble-ellipses-outline" size={Math.round(emojiSize * 0.9)} color={colors.ivory} />
           </View>
 
           <Text style={styles.personLabel}>Understand</Text>
@@ -317,10 +318,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
 
-  playText: {
-    color: colors.ivory,
-    fontSize: 9,
-  },
 
   communicationBubbleRow: {
     width: '100%',
@@ -379,11 +376,6 @@ const styles = StyleSheet.create({
     marginHorizontal: 12,
   },
 
-  connectionArrow: {
-    fontSize: 34,
-    fontWeight: '700',
-    color: colors.teal,
-  },
 
   communicationFooter: {
     flexDirection: 'row',
@@ -404,3 +396,4 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
 });
+
